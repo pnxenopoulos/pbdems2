@@ -2,6 +2,22 @@
 
 Notable pbdems2 changes live here.
 
+## v0.4.3
+
+- Add `PropertyFilter::for_query` to retain requested fields and subtrees along
+  with the pointer and array state needed to clear stale values.
+- Let adapters pass per-update bit lengths through `PacketEntities::with_update_lengths`.
+  Filtered playback can then skip excluded classes and trailing unrequested fields.
+- Add playback session methods to restore a keyframe's string tables and tick
+  interval (`restore_keyframe_metadata`), return the adapter alongside the final
+  state (`try_decode_segment_parts`), and replay selected command offsets in
+  stream order (`inspect_commands`).
+- Add `EntityContainer::same_replay_entities` to compare entity state across
+  replay segments, including dormant entities, skipped slots, and exact float bits.
+- Keep playback in one segment when command ticks move backward after signon so
+  tick-based splits cannot omit or duplicate commands.
+- Decode more field-path operations with a single prefix-table lookup.
+
 ## v0.4.2
 
 - Resolve fixed-array elements by index and return numeric indices in field

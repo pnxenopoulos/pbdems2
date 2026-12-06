@@ -1273,3 +1273,23 @@ fn wide_array_values_survive_independently_and_shrink_removes_only_discarded_ele
 }
 
 mod property_filter;
+
+#[test]
+fn restart_comparison_distinguishes_signed_zero_in_projected_fields() {
+    let with_zero = |value| {
+        let mut entities = EntityContainer::new();
+        let mut entity = Entity::new(1, 7, "Player".into());
+        entity.fields.insert(0, FieldValue::F32(value));
+        entities.insert(entity).unwrap();
+        entities
+    };
+    assert!(!with_zero(0.0).same_replay_entities(&with_zero(-0.0)));
+}
+
+#[test]
+fn unframed_restart_comparison_includes_skipped_slots() {
+    let mut warm = EntityContainer::new();
+    warm.set_skipped(9, Some(2));
+    let cold = EntityContainer::new();
+    assert!(!warm.same_replay_entities(&cold));
+}

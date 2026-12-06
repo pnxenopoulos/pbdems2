@@ -49,6 +49,111 @@ fn projected_scalars() -> EntityContainer {
     entities
 }
 
+fn framed_scalars(adjust: impl FnOnce(&mut Vec<u8>)) -> Result<EntityContainer> {
+    let schemas = two_fields();
+    let mut entities = EntityContainer::with_properties(PropertyFilter::for_query(
+        &schemas,
+        vec![("CTest", vec!["m_first".into()])],
+    ));
+    let mut bits = BitWriter::default();
+    let mut lengths = Vec::new();
+    for value in [300, 750] {
+        bits.push_ubitvar(0);
+        bits.push_bits(u64::from(CMD_CREATE_DELETE), 2);
+        bits.push_bits(0, 1);
+        bits.push_bits(7, NUM_SERIAL_NUM_BITS as usize);
+        bits.push_uvarint32(0);
+        let start = bits.bit_len();
+        emit_op(&mut bits, 0);
+        emit_op(&mut bits, 0);
+        emit_op(&mut bits, FINISH);
+        bits.push_uvarint32(value);
+        bits.push_uvarint32(12345);
+        lengths.push((bits.bit_len() - start) as u8);
+    }
+    adjust(&mut lengths);
+    entities.handle_packet_entities_filtered(
+        PacketEntities::new(2, &bits.finish(), 0).with_update_lengths(&lengths),
+        &classes(),
+        &schemas,
+        &StringTableContainer::new(),
+        &mut FieldDecodeContext::new(1.0 / 64.0),
+        &HashSet::from(["CTest"]),
+        &mut Vec::new(),
+    )?;
+    Ok(entities)
+}
+
+#[test]
+fn projected_tail_preserves_the_next_unaligned_entity() {
+    let entities = framed_scalars(|_| ()).unwrap();
+    for (index, expected) in [(0, 300), (1, 750)] {
+        let entity = entities.get(index).unwrap();
+        assert_eq!(entity.get_u32(Some(field_key(0))), expected);
+        assert!(entity.field_value(Some(field_key(1))).is_none());
+    }
+}
+
+#[test]
+fn selected_values_must_fit_in_their_advertised_frame() {
+    assert!(framed_scalars(|lengths| lengths[0] = 1).is_err());
+}
+
+#[test]
+fn only_updates_with_field_payloads_consume_a_length() {
+    let schemas = serializers();
+    let mut entities = EntityContainer::new();
+    entities.insert(Entity::new(3, 0, "CTest".into())).unwrap();
+    let mut bits = packet_writer(0, CMD_LEAVE);
+    bits.push_ubitvar(0);
+    bits.push_bits(0, 2);
+    bits.push_bits(1, 2); // PVS suppresses slot 1's update.
+    bits.push_ubitvar(0);
+    bits.push_bits(0, 2);
+    bits.push_bits(0, 2);
+    bits.push_bits(0b10101, 5); // Slot 2 is untracked.
+    bits.push_ubitvar(0);
+    bits.push_bits(0, 2);
+    bits.push_bits(0, 2);
+    let start = bits.bit_len();
+    emit_single_bool_update(&mut bits, true);
+    let lengths = [5, (bits.bit_len() - start) as u8];
+    entities
+        .handle_packet_entities_filtered(
+            PacketEntities::new(4, &bits.finish(), 1).with_update_lengths(&lengths),
+            &classes(),
+            &schemas,
+            &StringTableContainer::new(),
+            &mut FieldDecodeContext::new(1.0 / 64.0),
+            &HashSet::from(["CTest"]),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert!(entities.get(3).unwrap().get_bool(Some(field_key(0))));
+}
+
+#[test]
+fn missing_or_unused_lengths_fail() {
+    assert!(framed_scalars(|lengths| lengths.truncate(1)).is_err());
+    assert!(framed_scalars(|lengths| lengths.push(0)).is_err());
+}
+
+#[test]
+fn a_frame_cannot_extend_beyond_the_packet() {
+    assert!(framed_scalars(|lengths| lengths[1] = 127).is_err());
+}
+
+#[test]
+fn an_overflowing_length_cannot_wrap_to_a_valid_frame() {
+    assert!(
+        framed_scalars(|lengths| {
+            let first = lengths[0];
+            lengths.splice(..1, [first | 0x80, 0x80, 0x80, 0x80, 0x10]);
+        })
+        .is_err()
+    );
+}
+
 #[test]
 fn skipping_a_scalar_keeps_the_next_value_aligned() {
     assert_eq!(
@@ -370,6 +475,37 @@ fn selecting_one_array_element_does_not_select_its_siblings() {
     let filter = PropertyFilter::new(&schemas, [("CTest", ["m_values.1"])]);
     let mut entity = Entity::new(0, 0, "CTest".into());
     apply_fields(&mut entity, &schemas, &filter, &array_value(256, 99));
+    assert!(entity.fields.is_empty());
+}
+
+#[test]
+fn query_projection_keeps_only_the_selected_array_element_and_its_length() {
+    let schemas = array_schema();
+    let filter = PropertyFilter::for_query(&schemas, vec![("CTest", vec!["m_values.1".into()])]);
+    let mut entity = Entity::new(0, 0, "CTest".into());
+    for index in [1, 256] {
+        apply_fields(&mut entity, &schemas, &filter, &array_value(index, 99));
+    }
+    assert_eq!(entity.fields.len(), 1);
+    let mut bits = BitWriter::default();
+    emit_op(&mut bits, 0);
+    emit_op(&mut bits, FINISH);
+    bits.push_uvarint32(0);
+    apply_fields(&mut entity, &schemas, &filter, &bits.finish());
+    assert_eq!(entity.fields.len(), 1);
+    assert!(entity.field_value(Some(field_key(0))).is_some());
+}
+
+#[test]
+fn query_projection_omits_unrelated_array_shapes() {
+    let schemas = array_schema();
+    let filter = PropertyFilter::for_query(&schemas, vec![("CTest", vec![])]);
+    let mut bits = BitWriter::default();
+    emit_op(&mut bits, 0);
+    emit_op(&mut bits, FINISH);
+    bits.push_uvarint32(2);
+    let mut entity = Entity::new(0, 0, "CTest".into());
+    apply_fields(&mut entity, &schemas, &filter, &bits.finish());
     assert!(entity.fields.is_empty());
 }
 

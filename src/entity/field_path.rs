@@ -722,10 +722,9 @@ fn build_fieldop_hierarchy() -> Node {
 
 static FIELDOP_HIERARCHY: LazyLock<Node> = LazyLock::new(build_fieldop_hierarchy);
 
-// An eight-bit prefix resolves common operations in one lookup. A zero-length
-// entry means the code is longer, so the tree must decode it instead. Store
-// operation indices to keep this table to two bytes per entry.
-const PREFIX_BITS: usize = 8;
+// A 12-bit prefix resolves common field operations in one lookup. The 8 KiB
+// table stores two bytes per entry. Longer codes and short input use the tree.
+const PREFIX_BITS: usize = 12;
 
 #[derive(Clone, Copy)]
 struct PrefixEntry {

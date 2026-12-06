@@ -6,7 +6,7 @@ use crate::error::FieldValueConversionError;
 ///
 /// Each variant corresponds to a Source 2 network field type. The variant
 /// chosen at runtime depends on the field's serializer metadata.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum FieldValue {
     /// Single-bit boolean.
@@ -35,6 +35,23 @@ pub enum FieldValue {
     FloatVector(Vec<f32>),
     /// Euler angles (pitch, yaw, roll) in degrees.
     QAngle([f32; 3]),
+}
+
+impl FieldValue {
+    /// Compare decoded values exactly, including NaN payloads and signed zero.
+    pub(crate) fn same_bits(&self, other: &Self) -> bool {
+        let same = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        match (self, other) {
+            (Self::F32(x), Self::F32(y)) => x.to_bits() == y.to_bits(),
+            (Self::Vector2(x), Self::Vector2(y)) => same(x, y),
+            (Self::Vector3(x), Self::Vector3(y)) | (Self::QAngle(x), Self::QAngle(y)) => same(x, y),
+            (Self::Vector4(x), Self::Vector4(y)) => same(x, y),
+            (Self::FloatVector(x), Self::FloatVector(y)) => same(x, y),
+            _ => self == other,
+        }
+    }
 }
 
 impl fmt::Debug for FieldValue {

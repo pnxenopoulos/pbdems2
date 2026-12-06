@@ -110,7 +110,12 @@ impl<A: CheckpointAdapter> PreparedPlayback<A> {
     pub fn segment_plan(&self, max_segments: usize) -> Vec<PlaybackSegment> {
         let full_packets = self.index.full_packets();
         let interval_count = full_packets.len().saturating_add(1);
-        let count = max_segments.max(1).min(interval_count);
+        // Tick-bounded ranges would omit or duplicate commands after a rewind.
+        let count = if self.index.tick_regression {
+            1
+        } else {
+            max_segments.max(1).min(interval_count)
+        };
         let boundary_index = |segment: usize| segment * interval_count / count - 1;
         (0..count)
             .map(|i| PlaybackSegment {
@@ -277,6 +282,19 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
             on_tick,
         )
     }
+    /// Restore string tables and timing captured immediately before a keyframe
+    /// from the same recording. Entity state and property selection are preserved.
+    pub fn restore_keyframe_metadata(
+        &mut self,
+        tables: crate::entity::StringTableContainer,
+        tick_interval: f32,
+    ) -> crate::error::Result<()> {
+        super::validate_tick_interval(tick_interval)?;
+        self.state.string_tables = tables;
+        self.state.tick_interval = tick_interval;
+        Ok(())
+    }
+
     /// Initial session state before playback begins.
     pub const fn state(&self) -> &ParserState {
         &self.state
@@ -496,12 +514,27 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
 
     /// Fallible segment playback with mutable adapter access at each tick.
     pub fn try_decode_segment_with_adapter<F>(
-        mut self,
+        self,
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
         on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
+    where
+        F: FnMut(&ParserState, &mut A) -> std::result::Result<(), A::Error>,
+    {
+        self.try_decode_segment_parts(start, end_tick, class_filter, on_tick)
+            .map(|(state, _)| state)
+    }
+
+    /// Decode a segment and return its adapter, including any collected observations.
+    pub fn try_decode_segment_parts<F>(
+        mut self,
+        start: Option<usize>,
+        end_tick: i32,
+        class_filter: &HashSet<&str>,
+        on_tick: F,
+    ) -> std::result::Result<(ParserState, A), A::Error>
     where
         F: FnMut(&ParserState, &mut A) -> std::result::Result<(), A::Error>,
     {
@@ -515,7 +548,57 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
                 on_tick,
             )?;
         }
-        Ok(self.state)
+        Ok((self.state, self.adapter))
+    }
+
+    /// Apply selected post-signon command frames in stream order, starting
+    /// from the signon state. The caller supplies offsets from the same demo
+    /// and an adapter whose inputs are complete in that selection.
+    pub fn inspect_commands(mut self, offsets: &[usize]) -> std::result::Result<A, A::Error> {
+        use crate::entity::FieldDecodeContext;
+        let demo = &self.parser.demo;
+        let limits = demo.limits();
+        let mut fields = FieldDecodeContext::with_limits(self.state.tick_interval(), limits);
+        let mut paths = Vec::new();
+        let mut body = Vec::new();
+        let mut minimum = self
+            .prepared
+            .index
+            .stream_start()
+            .unwrap_or(demo.data().len());
+        for &offset in offsets {
+            if offset < minimum {
+                return Err(Error::Parse {
+                    context: "expected increasing post-signon command offsets".into(),
+                }
+                .into());
+            }
+            let frame = demo
+                .commands_from(offset)?
+                .next()
+                .transpose()?
+                .ok_or_else(|| Error::Parse {
+                    context: "missing indexed command".into(),
+                })?;
+            minimum = frame.end_offset();
+            if self.state.tick != frame.header().tick {
+                self.state.clear_tick_changes();
+            }
+            self.state.tick = frame.header().tick;
+            frame.decode_body(&mut body)?;
+            self.adapter.handle_command(
+                &frame,
+                &body,
+                &mut super::CommandContext {
+                    state: &mut self.state,
+                    field_decode_context: &mut fields,
+                    field_paths: &mut paths,
+                    limits,
+                    class_filter: None,
+                },
+            )?;
+        }
+        Ok(self.adapter)
     }
 }
 
@@ -638,6 +721,34 @@ mod tests {
         push_command(&mut bytes, command::PACKET, 3);
         push_command(&mut bytes, command::STOP, 4);
         bytes
+    }
+
+    #[test]
+    fn indexed_inspection_applies_only_the_selected_command_frames() {
+        let data = fixture();
+        let parser = DemoParser::new(&data).unwrap();
+        let prepared = parser.prepare(StatefulAdapter::default(), 1.0).unwrap();
+        let start = prepared.index().stream_start().unwrap();
+        let adapter = prepared
+            .session(parser)
+            .unwrap()
+            .inspect_commands(&[start, start + 6])
+            .unwrap();
+        assert_eq!(adapter.tick_messages, [1, 3]);
+    }
+
+    #[test]
+    fn a_tick_regression_disables_tick_bounded_segments() {
+        let mut data = fixture();
+        data.splice(
+            data.len() - 3..data.len() - 3,
+            [command::PACKET as u8, 1, 0],
+        );
+        let prepared = DemoParser::new(&data)
+            .unwrap()
+            .prepare(StatefulAdapter::default(), 1.0)
+            .unwrap();
+        assert_eq!(prepared.segment_plan(4).len(), 1);
     }
 
     fn repeated_tick_fixture() -> Vec<u8> {

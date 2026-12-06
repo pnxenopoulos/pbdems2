@@ -5,6 +5,10 @@ pub(crate) struct BitWriter {
 }
 
 impl BitWriter {
+    pub(crate) fn bit_len(&self) -> usize {
+        self.bit_position
+    }
+
     pub(crate) fn push_bool(&mut self, value: bool) {
         self.push_bits(u64::from(value), 1);
     }

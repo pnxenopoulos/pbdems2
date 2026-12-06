@@ -88,6 +88,7 @@ pub struct DemoIndex {
     distinct_ticks: Vec<i32>,
     stream_start: Option<usize>,
     schema_changes: bool,
+    pub(crate) tick_regression: bool,
 }
 
 impl DemoIndex {
@@ -325,10 +326,16 @@ impl<'a> Demo<'a> {
         let mut index = DemoIndex::default();
         let mut past_sync = false;
         let mut last_tick = None;
+        let mut previous_command_tick = None;
 
         for frame in self.commands() {
             let frame = frame?;
             let header = frame.header();
+            if past_sync {
+                index.tick_regression |=
+                    previous_command_tick.is_some_and(|tick| header.tick < tick);
+                previous_command_tick = Some(header.tick);
+            }
             if header.cmd == command::SYNC_TICK {
                 if !past_sync {
                     index.stream_start = Some(frame.end_offset());

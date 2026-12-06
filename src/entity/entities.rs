@@ -38,6 +38,7 @@ pub struct PacketEntities<'a> {
     /// Count of leading PVS visibility bits preceding each delta, or `0` when
     /// the game does not send them.
     pub has_pvs_vis_bits: u32,
+    update_lengths: &'a [u8],
 }
 
 impl<'a> PacketEntities<'a> {
@@ -47,7 +48,17 @@ impl<'a> PacketEntities<'a> {
             updated_entries,
             entity_data,
             has_pvs_vis_bits,
+            update_lengths: &[],
         }
+    }
+
+    /// Supply the optional serialized-entities table (one varint bit length per
+    /// create/update payload). Filtered playback can skip excluded classes
+    /// without interpreting their field data. An empty table uses the ordinary
+    /// field-by-field decoder.
+    pub const fn with_update_lengths(mut self, lengths: &'a [u8]) -> Self {
+        self.update_lengths = lengths;
+        self
     }
 }
 
@@ -131,6 +142,28 @@ pub(super) fn resolve_field_path<'a>(
 // update, which is why entities must not be dropped on leave.
 const CMD_LEAVE: u8 = 0x01;
 const CMD_CREATE_DELETE: u8 = 0x02;
+
+#[inline]
+fn read_update_length(reader: &mut crate::io::ByteReader<'_>) -> Result<u32> {
+    let start = reader.position();
+    let length = reader.read_uvarint32()?;
+    if reader.position() - start == 5 && reader.data()[start + 4] > 0x0f {
+        return Err(Error::Parse {
+            context: "packet entity update length exceeds a 32-bit varint".into(),
+        });
+    }
+    Ok(length)
+}
+
+#[inline]
+fn check_update_length(start: usize, reader: &BitReader, length: Option<u32>) -> Result<()> {
+    if length.is_some_and(|n| reader.position() - start != n as usize) {
+        return Err(Error::Parse {
+            context: "packet entity update length disagrees with decoded fields".into(),
+        });
+    }
+    Ok(())
+}
 
 /// Stable identity for one occupant of an entity slot.
 ///
@@ -276,7 +309,6 @@ impl Entity {
     }
 
     /// Apply field path deltas from a bit reader using the given serializer.
-    #[allow(clippy::needless_range_loop)]
     fn apply_update<const PROJECTED: bool>(
         &mut self,
         br: &mut BitReader,
@@ -285,17 +317,33 @@ impl Entity {
         fp_buf: &mut Vec<FieldPath>,
         properties: Option<&ClassProperties>,
     ) -> Result<()> {
+        self.apply_framed_update::<PROJECTED>(br, serializer, ctx, fp_buf, properties, None)
+    }
+
+    fn apply_framed_update<const PROJECTED: bool>(
+        &mut self,
+        br: &mut BitReader,
+        serializer: &Serializer,
+        ctx: &mut FieldDecodeContext,
+        fp_buf: &mut Vec<FieldPath>,
+        properties: Option<&ClassProperties>,
+        length: Option<u32>,
+    ) -> Result<()> {
         // Mixed sessions keep unlisted classes on the full field loop too.
         if PROJECTED && properties.is_none() {
             return self.apply_update::<false>(br, serializer, ctx, fp_buf, None);
         }
         let limits = ctx.limits();
+        let start = br.position();
         field_path::read_field_paths_with_limits(br, fp_buf, &limits)?;
-
-        for fp_idx in 0..fp_buf.len() {
-            let field = resolve_field_path(serializer, &fp_buf[fp_idx])?;
-
-            let key = fp_buf[fp_idx].pack_decoded();
+        let prefix = if PROJECTED && length.is_some() {
+            properties.map_or(fp_buf.len(), |p| p.value_prefix(fp_buf))
+        } else {
+            fp_buf.len()
+        };
+        for (fp_idx, path) in fp_buf[..prefix].iter().enumerate() {
+            let field = resolve_field_path(serializer, path)?;
+            let key = path.pack_decoded();
             if PROJECTED && properties.is_some_and(|selected| !selected.retains(key, field)) {
                 field.metadata.decoder.skip(ctx, br).map_err(|error| Error::Parse {
                     context: format!("skipped field #{fp_idx} key={key:#x} (type: {}, decoder: {:?}, pos: {}, remaining: {}): {error}", field.var_type, field.metadata.decoder, br.position(), br.bits_remaining()),
@@ -352,6 +400,16 @@ impl Entity {
             }
         }
 
+        if prefix < fp_buf.len()
+            && let Some(bits) = length
+        {
+            let remaining = (bits as usize)
+                .checked_sub(br.position() - start)
+                .ok_or_else(|| Error::Parse {
+                    context: "selected fields exceed packet entity update length".into(),
+                })?;
+            br.skip_bits(remaining)?;
+        }
         Ok(())
     }
 
@@ -917,6 +975,8 @@ impl EntityContainer {
         self.serializer_bindings.refresh(class_info, serializers);
         let entity_data = msg.entity_data;
         let mut br = BitReader::new(entity_data);
+        let mut lengths = (FILTERED && !msg.update_lengths.is_empty())
+            .then(|| crate::io::ByteReader::new(msg.update_lengths));
 
         let mut entity_index: i32 = -1;
 
@@ -937,6 +997,7 @@ impl EntityContainer {
                     self.handle_create::<PROJECTED>(
                         entity_index,
                         &mut br,
+                        lengths.as_mut().map(read_update_length).transpose()?,
                         class_info,
                         serializers,
                         string_tables,
@@ -953,19 +1014,26 @@ impl EntityContainer {
                     if has_pvs_vis_bits > 0 && (br.read_bits(2)? & 0x01) != 0 {
                         continue;
                     }
-                    if FILTERED {
-                        self.handle_update_filtered::<PROJECTED>(
-                            entity_index,
-                            &mut br,
-                            class_info,
-                            serializers,
-                            field_decode_ctx,
-                            fp_buf,
-                        )?;
+                    let length = lengths.as_mut().map(read_update_length).transpose()?;
+                    if FILTERED && self.get(entity_index).is_none() {
+                        if let Some(bits) = length {
+                            br.skip_bits(bits as usize)?;
+                        } else {
+                            self.skip_untracked_update(
+                                entity_index,
+                                &mut br,
+                                class_info,
+                                serializers,
+                                field_decode_ctx,
+                                fp_buf,
+                            )?;
+                        }
                     } else {
+                        let start = br.position();
                         self.handle_update::<PROJECTED>(
                             entity_index,
                             &mut br,
+                            length,
                             serializers,
                             field_decode_ctx,
                             fp_buf,
@@ -978,6 +1046,7 @@ impl EntityContainer {
                                 e
                             ),
                         })?;
+                        check_update_length(start, &br, length)?;
                     }
                 }
             } else {
@@ -985,6 +1054,11 @@ impl EntityContainer {
             }
         }
 
+        if lengths.is_some_and(|r| !r.is_empty()) {
+            return Err(Error::Parse {
+                context: "unused packet entity update lengths".into(),
+            });
+        }
         Ok(())
     }
 
@@ -1068,6 +1142,7 @@ impl EntityContainer {
         &mut self,
         index: i32,
         br: &mut BitReader,
+        length: Option<u32>,
         class_info: &ClassInfo,
         serializers: &SerializerContainer,
         string_tables: &StringTableContainer,
@@ -1078,6 +1153,7 @@ impl EntityContainer {
         let class_id = br.read_bits(class_info.bits())? as i32;
         let serial = br.read_bits(NUM_SERIAL_NUM_BITS as usize)? as u32;
         let _unknown = br.read_uvarint32()?;
+        let start = br.position();
 
         let class_entry = class_info.by_id(class_id).ok_or_else(|| Error::Parse {
             context: format!("unknown class_id {class_id}"),
@@ -1091,7 +1167,11 @@ impl EntityContainer {
             })?;
 
         if class_filter.is_some_and(|filter| !filter.contains(class_entry.network_name.as_ref())) {
-            Entity::skip_update(br, serializer, field_decode_ctx, fp_buf)?;
+            if let Some(bits) = length {
+                br.skip_bits(bits as usize)?;
+            } else {
+                Entity::skip_update(br, serializer, field_decode_ctx, fp_buf)?;
+            }
             self.delete_entity(index);
             self.set_skipped(index, Some(class_id));
             return Ok(());
@@ -1130,7 +1210,14 @@ impl EntityContainer {
 
         // Apply create delta
         entity
-            .apply_update::<PROJECTED>(br, serializer, field_decode_ctx, fp_buf, properties)
+            .apply_framed_update::<PROJECTED>(
+                br,
+                serializer,
+                field_decode_ctx,
+                fp_buf,
+                properties,
+                length,
+            )
             .map_err(|err| Error::Parse {
                 context: format!(
                     "create delta for {} (class_id {}): {}",
@@ -1138,6 +1225,7 @@ impl EntityContainer {
                 ),
             })?;
         self.set_skipped(index, None);
+        check_update_length(start, br, length)?;
         self.put_entity(index, entity);
 
         Ok(())
@@ -1147,6 +1235,7 @@ impl EntityContainer {
         &mut self,
         index: i32,
         br: &mut BitReader,
+        length: Option<u32>,
         serializers: &SerializerContainer,
         field_decode_ctx: &mut FieldDecodeContext,
         fp_buf: &mut Vec<FieldPath>,
@@ -1180,12 +1269,13 @@ impl EntityContainer {
             } else {
                 None
             };
-            entity.apply_update::<PROJECTED>(
+            entity.apply_framed_update::<PROJECTED>(
                 br,
                 serializer,
                 field_decode_ctx,
                 fp_buf,
                 properties,
+                length,
             )?;
             EntityChange::from_entity(kind, entity)
         };
@@ -1194,8 +1284,7 @@ impl EntityContainer {
         Ok(())
     }
 
-    /// Returns `true` if this entity is tracked and was updated (vs. skipped).
-    fn handle_update_filtered<const PROJECTED: bool>(
+    fn skip_untracked_update(
         &mut self,
         index: i32,
         br: &mut BitReader,
@@ -1203,13 +1292,7 @@ impl EntityContainer {
         serializers: &SerializerContainer,
         field_decode_ctx: &mut FieldDecodeContext,
         fp_buf: &mut Vec<FieldPath>,
-    ) -> Result<bool> {
-        // Check if we're tracking this entity
-        if self.get(index).is_some() {
-            self.handle_update::<PROJECTED>(index, br, serializers, field_decode_ctx, fp_buf)?;
-            return Ok(true);
-        }
-
+    ) -> Result<()> {
         // Entity is not tracked - check if we know its class from skipped creates
         if let Some(class_id) = self.skipped_class(index) {
             let class_entry = class_info.by_id(class_id).ok_or_else(|| Error::Parse {
@@ -1223,15 +1306,33 @@ impl EntityContainer {
                     context: format!("no serializer for {}", class_entry.network_name),
                 })?;
 
-            // Skip this update
             Entity::skip_update(br, serializer, field_decode_ctx, fp_buf)?;
-            return Ok(false);
         }
+        Ok(())
+    }
 
-        // Index is in neither map. This can only happen if the entity was
-        // created before filtering began; a well-formed stream from the start
-        // never reaches here.
-        Ok(false)
+    /// Compare the state that later entity packets can observe, for two runs
+    /// with the same schema, property selection, and class filter. Include
+    /// dormant entities and the skipped-slot classes used by unframed updates.
+    pub fn same_replay_entities(&self, other: &Self) -> bool {
+        let occupied = |slots: &[i32]| slots.iter().rposition(|&id| id != -1).map_or(0, |i| i + 1);
+        if self.skipped_entity_classes[..occupied(&self.skipped_entity_classes)]
+            != other.skipped_entity_classes[..occupied(&other.skipped_entity_classes)]
+        {
+            return false;
+        }
+        self.occupied_count == other.occupied_count
+            && self.iter().all(|(slot, a)| {
+                other.get(slot).is_some_and(|b| {
+                    a.serial == b.serial
+                        && a.class_id == b.class_id
+                        && a.active == b.active
+                        && a.fields.len() == b.fields.len()
+                        && a.fields
+                            .iter()
+                            .all(|(k, v)| b.fields.get(k).is_some_and(|w| v.same_bits(w)))
+                })
+            })
     }
 
     /// Look up an entity by its slot index.
