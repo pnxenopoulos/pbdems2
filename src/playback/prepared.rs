@@ -83,6 +83,8 @@ impl DemoIdentity {
 /// neutral parser state are, allowing independent sessions to be created from
 /// scoped worker threads.
 pub struct PreparedPlayback<A: CheckpointAdapter> {
+    pub(super) keyframes:
+        std::sync::Mutex<std::collections::BTreeMap<usize, super::restart::Metadata>>,
     initial_state: ParserState,
     adapter_checkpoint: A::Checkpoint,
     index: DemoIndex,
@@ -174,10 +176,10 @@ impl<A: CheckpointAdapter> PreparedPlayback<A> {
 /// Playback methods consume the session so its mutable entity, string-table,
 /// and adapter state cannot accidentally leak into another run.
 pub struct PlaybackSession<'demo, 'prepared, A: CheckpointAdapter> {
-    parser: DemoParser<'demo>,
-    prepared: &'prepared PreparedPlayback<A>,
-    state: ParserState,
-    adapter: A,
+    pub(super) parser: DemoParser<'demo>,
+    pub(super) prepared: &'prepared PreparedPlayback<A>,
+    pub(super) state: ParserState,
+    pub(super) adapter: A,
 }
 
 /// Exact completed-tick state, next command cursor, and adapter configuration.
@@ -245,6 +247,7 @@ impl<A: CheckpointAdapter> PlaybackCheckpoint<A> {
             start,
             Some(target_tick),
             Some(classes),
+            None,
             on_tick,
         )?;
         state.clear_tick_changes();
@@ -555,6 +558,15 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
     /// from the signon state. The caller supplies offsets from the same demo
     /// and an adapter whose inputs are complete in that selection.
     pub fn inspect_commands(mut self, offsets: &[usize]) -> std::result::Result<A, A::Error> {
+        self.inspect_with_observer(offsets, None)?;
+        Ok(self.adapter)
+    }
+
+    pub(super) fn inspect_with_observer(
+        &mut self,
+        offsets: &[usize],
+        mut observer: Option<&mut super::restart::Observer>,
+    ) -> std::result::Result<(), A::Error> {
         use crate::entity::FieldDecodeContext;
         let demo = &self.parser.demo;
         let limits = demo.limits();
@@ -590,6 +602,9 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
                 &frame,
                 &body,
                 &mut super::CommandContext {
+                    observation: observer
+                        .as_deref_mut()
+                        .map(|o| o.command(&frame, &self.state)),
                     state: &mut self.state,
                     field_decode_context: &mut fields,
                     field_paths: &mut paths,
@@ -598,7 +613,7 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
                 },
             )?;
         }
-        Ok(self.adapter)
+        Ok(())
     }
 }
 
@@ -621,6 +636,7 @@ impl<'demo> DemoParser<'demo> {
         }
 
         Ok(PreparedPlayback {
+            keyframes: Default::default(),
             initial_state,
             adapter_checkpoint: adapter.checkpoint(),
             index,
@@ -912,6 +928,49 @@ mod tests {
         }
         push_command(&mut bytes, command::STOP, 10);
         bytes
+    }
+
+    #[test]
+    fn verified_snapshots_assign_each_boundary_tick_to_one_worker() {
+        let bytes = segmented_fixture();
+        let parser = DemoParser::new(&bytes).unwrap();
+        let prepared = parser
+            .prepare(StatefulAdapter::default(), 1.0 / 64.0)
+            .unwrap();
+        let parts = prepared
+            .session(parser)
+            .unwrap()
+            .collect_entity_snapshots(
+                3,
+                &HashSet::new(),
+                Vec::new,
+                |ticks, tick, _| ticks.push(tick),
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.concat(), (1..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn failed_collector_continuity_discards_all_speculative_rows() {
+        let bytes = segmented_fixture();
+        let parser = DemoParser::new(&bytes).unwrap();
+        let prepared = parser
+            .prepare(StatefulAdapter::default(), 1.0 / 64.0)
+            .unwrap();
+        let parts = prepared
+            .session(parser)
+            .unwrap()
+            .collect_entity_snapshots(
+                3,
+                &HashSet::new(),
+                Vec::new,
+                |ticks, tick, _| ticks.push(tick),
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(parts, [(1..=10).collect::<Vec<_>>()]);
     }
 
     fn assert_send_sync<T: Send + Sync>() {}

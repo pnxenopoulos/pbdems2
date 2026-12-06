@@ -177,6 +177,53 @@ fn update_packet(index: u32, value: bool) -> Vec<u8> {
     writer.finish()
 }
 
+#[test]
+fn decoder_observes_slot_dependencies_even_for_skipped_classes() {
+    let mut entities = EntityContainer::new();
+    let mut touches = Vec::new();
+    let mut pvs_noop = packet_writer(0, 0);
+    pvs_noop.push_bits(1, 2);
+    let packets = [
+        (create_packet(0, true), 0, false),
+        (packet_writer(0, CMD_LEAVE).finish(), 0, false),
+        (pvs_noop.finish(), 1, false),
+        (packet_writer(0, 0).finish(), 0, true),
+        (
+            packet_writer(0, CMD_LEAVE | CMD_CREATE_DELETE).finish(),
+            0,
+            false,
+        ),
+    ];
+    for (data, pvs, framed) in packets {
+        let packet = PacketEntities::new(1, &data, pvs);
+        let packet = if framed {
+            packet.with_update_lengths(&[0])
+        } else {
+            packet
+        };
+        entities
+            .handle_filtered_observed(
+                packet,
+                &classes(),
+                &serializers(),
+                &StringTableContainer::new(),
+                &mut FieldDecodeContext::new(1.0 / 64.0),
+                &HashSet::new(),
+                &mut Vec::new(),
+                |slot, touch, framed| touches.push((slot, touch, framed)),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        touches,
+        [
+            (0, SlotTouch::Replaced, false),
+            (0, SlotTouch::Read, true),
+            (0, SlotTouch::Replaced, true)
+        ]
+    );
+}
+
 fn apply_packet(
     entities: &mut EntityContainer,
     data: &[u8],

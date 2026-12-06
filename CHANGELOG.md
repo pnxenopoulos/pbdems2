@@ -2,6 +2,17 @@
 
 Notable pbdems2 changes live here.
 
+## v0.4.4
+
+- Add `PlaybackSession::collect_entity_snapshots` for projected tick data and
+  `collect_active_snapshots` for stateless rows of active entities. Both verify
+  full-packet restarts, preserve row order, and retry from signon on failure.
+- Add `try_audited_segments` for consumers that validate their own boundaries,
+  `keyframe_metadata` and `restore_cached_keyframe` for exact metadata, and
+  `PreparedPlayback::map_segments` for ordered parallel collection.
+- Let adapters call `CommandContext::skip_entity_payload` before copying or
+  decoding entity protobuf messages during metadata-only playback.
+
 ## v0.4.3
 
 - Add `PropertyFilter::for_query` to retain requested fields and subtrees along

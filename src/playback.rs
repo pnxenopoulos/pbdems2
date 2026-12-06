@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 mod prepared;
+mod restart;
 
 pub use prepared::{
     CheckpointAdapter, PlaybackCheckpoint, PlaybackSegment, PlaybackSession, PreparedPlayback,
@@ -125,6 +126,7 @@ fn validate_tick_interval(tick_interval: f32) -> Result<()> {
 /// The adapter decodes its generated messages and immediately converts them
 /// into these neutral inputs. It never has to manipulate container internals.
 pub struct CommandContext<'state, 'filter> {
+    observation: Option<restart::CommandObservation<'state>>,
     state: &'state mut ParserState,
     field_decode_context: &'state mut FieldDecodeContext,
     field_paths: &'state mut Vec<FieldPath>,
@@ -189,6 +191,9 @@ impl<'state, 'filter> CommandContext<'state, 'filter> {
 
     /// Update the tick interval reported by server-info.
     pub fn set_tick_interval(&mut self, tick_interval: f32) -> Result<()> {
+        if let Some(o) = &mut self.observation {
+            o.metadata_changed();
+        }
         validate_tick_interval(tick_interval)?;
         self.state.tick_interval = tick_interval;
         self.field_decode_context.set_tick_interval(tick_interval);
@@ -197,6 +202,9 @@ impl<'state, 'filter> CommandContext<'state, 'filter> {
 
     /// Create a string table from a neutral adapter message.
     pub fn create_string_table(&mut self, table: CreateStringTable) -> Result<()> {
+        if let Some(o) = &mut self.observation {
+            o.metadata_changed();
+        }
         let baseline = self
             .state
             .string_tables
@@ -209,6 +217,9 @@ impl<'state, 'filter> CommandContext<'state, 'filter> {
 
     /// Apply an incremental string-table update.
     pub fn update_string_table(&mut self, update: UpdateStringTable) -> Result<()> {
+        if let Some(o) = &mut self.observation {
+            o.metadata_changed();
+        }
         let baseline = self
             .state
             .string_tables
@@ -224,6 +235,9 @@ impl<'state, 'filter> CommandContext<'state, 'filter> {
         &mut self,
         tables: impl IntoIterator<Item = (String, Vec<StringTableEntry>)>,
     ) -> Result<()> {
+        if let Some(o) = &mut self.observation {
+            o.metadata_changed();
+        }
         self.state
             .string_tables
             .do_full_update_with_limits(tables, &self.limits)?;
@@ -231,10 +245,38 @@ impl<'state, 'filter> CommandContext<'state, 'filter> {
         Ok(())
     }
 
+    /// Let metadata-only passes skip an entity payload before decoding its protobuf.
+    /// Call once per entity message, before copying its bytes. A false result
+    /// means the adapter should decode it and call `apply_packet_entities`.
+    pub fn skip_entity_payload(&mut self) -> bool {
+        self.observation
+            .as_mut()
+            .is_some_and(|o| o.skip_entities(self.state))
+    }
+
     /// Apply a packet-entities message, honoring the playback class filter.
     pub fn apply_packet_entities(&mut self, packet: PacketEntities<'_>) -> Result<()> {
+        if self.skip_entity_payload() {
+            return Ok(());
+        }
+        let reads = self
+            .observation
+            .as_mut()
+            .and_then(|o| o.entity_read(self.state));
         let state = &mut self.state;
         if let Some(filter) = self.class_filter {
+            if let Some(reads) = reads {
+                return state.entities.handle_filtered_observed(
+                    packet,
+                    &state.class_info,
+                    &state.serializers,
+                    &state.string_tables,
+                    self.field_decode_context,
+                    filter,
+                    self.field_paths,
+                    |slot, touch, framed| reads.observe(slot, touch, framed),
+                );
+            }
             state.entities.handle_packet_entities_filtered(
                 packet,
                 &state.class_info,
@@ -657,6 +699,7 @@ impl<'a> DemoParser<'a> {
             }
             frame.decode_body(&mut body).map_err(A::Error::from)?;
             let mut context = CommandContext {
+                observation: None,
                 state: &mut state,
                 field_decode_context: &mut field_decode_context,
                 field_paths: &mut field_paths,
@@ -689,7 +732,7 @@ impl<'a> DemoParser<'a> {
         A: DemoAdapter,
         F: FnMut(&ParserState, &mut A) -> std::result::Result<(), A::Error>,
     {
-        self.replay_cursor(adapter, state, start, end_tick, class_filter, on_tick)?;
+        self.replay_cursor(adapter, state, start, end_tick, class_filter, None, on_tick)?;
         Ok(())
     }
 
@@ -701,6 +744,7 @@ impl<'a> DemoParser<'a> {
         start: usize,
         end_tick: Option<i32>,
         class_filter: Option<&HashSet<&str>>,
+        mut observer: Option<&mut restart::Observer>,
         mut on_tick: F,
     ) -> std::result::Result<usize, A::Error>
     where
@@ -741,6 +785,7 @@ impl<'a> DemoParser<'a> {
 
             frame.decode_body(&mut body).map_err(A::Error::from)?;
             let mut context = CommandContext {
+                observation: observer.as_deref_mut().map(|o| o.command(&frame, state)),
                 state,
                 field_decode_context: &mut field_decode_context,
                 field_paths: &mut field_paths,

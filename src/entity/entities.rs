@@ -140,6 +140,13 @@ pub(super) fn resolve_field_path<'a>(
 // `0b11` = leave + delete (remove). Crucially, a plain leave (`0b01`) does NOT
 // remove the entity — it merely goes dormant and can be re-activated by a later
 // update, which is why entities must not be dropped on leave.
+/// The effect of a packet operation on the prior contents of its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotTouch {
+    Read,
+    Replaced,
+}
+
 const CMD_LEAVE: u8 = 0x01;
 const CMD_CREATE_DELETE: u8 = 0x02;
 
@@ -268,6 +275,17 @@ pub struct Entity {
 }
 
 impl Entity {
+    pub(crate) fn same_replay_state(&self, other: &Self) -> bool {
+        self.serial == other.serial
+            && self.class_id == other.class_id
+            && self.active == other.active
+            && self.fields.len() == other.fields.len()
+            && self
+                .fields
+                .iter()
+                .all(|(key, value)| other.fields.get(key).is_some_and(|v| value.same_bits(v)))
+    }
+
     /// Composite identity for this slot occupant.
     pub const fn id(&self) -> EntityId {
         EntityId::new(self.index, self.serial)
@@ -934,6 +952,7 @@ impl EntityContainer {
                 field_decode_ctx,
                 None,
                 fp_buf,
+                |_, _, _| {},
             )
         } else {
             self.handle_packet_entities_impl::<false, false>(
@@ -944,6 +963,7 @@ impl EntityContainer {
                 field_decode_ctx,
                 None,
                 fp_buf,
+                |_, _, _| {},
             )
         }
     }
@@ -958,6 +978,7 @@ impl EntityContainer {
         field_decode_ctx: &mut FieldDecodeContext,
         class_filter: Option<&HashSet<&str>>,
         fp_buf: &mut Vec<FieldPath>,
+        mut observe: impl FnMut(i32, SlotTouch, bool),
     ) -> Result<()> {
         let update_count = usize::try_from(msg.updated_entries).map_err(|_| Error::Parse {
             context: format!(
@@ -994,6 +1015,7 @@ impl EntityContainer {
 
             if cmd & CMD_LEAVE == 0 {
                 if cmd & CMD_CREATE_DELETE != 0 {
+                    observe(entity_index, SlotTouch::Replaced, lengths.is_some());
                     self.handle_create::<PROJECTED>(
                         entity_index,
                         &mut br,
@@ -1014,6 +1036,7 @@ impl EntityContainer {
                     if has_pvs_vis_bits > 0 && (br.read_bits(2)? & 0x01) != 0 {
                         continue;
                     }
+                    observe(entity_index, SlotTouch::Read, lengths.is_some());
                     let length = lengths.as_mut().map(read_update_length).transpose()?;
                     if FILTERED && self.get(entity_index).is_none() {
                         if let Some(bits) = length {
@@ -1050,7 +1073,11 @@ impl EntityContainer {
                     }
                 }
             } else {
-                self.handle_leave_filtered(entity_index, cmd & CMD_CREATE_DELETE != 0);
+                let delete = cmd & CMD_CREATE_DELETE != 0;
+                if delete {
+                    observe(entity_index, SlotTouch::Replaced, true);
+                }
+                self.handle_leave_filtered(entity_index, delete);
             }
         }
 
@@ -1099,6 +1126,30 @@ impl EntityContainer {
         class_filter: &HashSet<&str>,
         fp_buf: &mut Vec<FieldPath>,
     ) -> Result<()> {
+        self.handle_filtered_observed(
+            msg,
+            class_info,
+            serializers,
+            string_tables,
+            field_decode_ctx,
+            class_filter,
+            fp_buf,
+            |_, _, _| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_filtered_observed(
+        &mut self,
+        msg: PacketEntities<'_>,
+        class_info: &ClassInfo,
+        serializers: &SerializerContainer,
+        string_tables: &StringTableContainer,
+        field_decode_ctx: &mut FieldDecodeContext,
+        class_filter: &HashSet<&str>,
+        fp_buf: &mut Vec<FieldPath>,
+        observe: impl FnMut(i32, SlotTouch, bool),
+    ) -> Result<()> {
         if self.properties.is_some() {
             self.validate_properties(serializers)?;
             self.handle_packet_entities_impl::<true, true>(
@@ -1109,6 +1160,7 @@ impl EntityContainer {
                 field_decode_ctx,
                 Some(class_filter),
                 fp_buf,
+                observe,
             )
         } else {
             self.handle_packet_entities_impl::<true, false>(
@@ -1119,6 +1171,7 @@ impl EntityContainer {
                 field_decode_ctx,
                 Some(class_filter),
                 fp_buf,
+                observe,
             )
         }
     }
@@ -1322,17 +1375,9 @@ impl EntityContainer {
             return false;
         }
         self.occupied_count == other.occupied_count
-            && self.iter().all(|(slot, a)| {
-                other.get(slot).is_some_and(|b| {
-                    a.serial == b.serial
-                        && a.class_id == b.class_id
-                        && a.active == b.active
-                        && a.fields.len() == b.fields.len()
-                        && a.fields
-                            .iter()
-                            .all(|(k, v)| b.fields.get(k).is_some_and(|w| v.same_bits(w)))
-                })
-            })
+            && self
+                .iter()
+                .all(|(slot, a)| other.get(slot).is_some_and(|b| a.same_replay_state(b)))
     }
 
     /// Look up an entity by its slot index.
