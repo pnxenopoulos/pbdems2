@@ -91,6 +91,7 @@ pub(super) enum Observer {
     Audit {
         classes: Vec<i32>,
         dirty: bool,
+        skip_before: usize,
         trace: Trace,
     },
     Verify {
@@ -146,6 +147,7 @@ impl CommandObservation<'_> {
     pub(super) fn skip_entities(&mut self, state: &ParserState) -> bool {
         match self.mode {
             Observer::Seeds { .. } => true,
+            Observer::Audit { skip_before, .. } if self.offset < *skip_before => true,
             Observer::Verify { reads, valid } => {
                 while reads
                     .last()
@@ -170,6 +172,7 @@ impl CommandObservation<'_> {
                 classes,
                 dirty,
                 trace,
+                ..
             } => {
                 if std::mem::take(dirty) {
                     trace.command(self.offset);
@@ -250,6 +253,7 @@ impl Boundary {
 #[derive(Clone, Copy, PartialEq)]
 enum Proof {
     MetadataOnly,
+    Events,
     Exact,
     Active,
 }
@@ -400,7 +404,58 @@ where
             self.run_to_end_filtered(classes, |s| visit(&mut rows, s, plan[0]))?;
             return Ok(Some(vec![rows]));
         }
-        self.try_parts(&plan, classes, Proof::MetadataOnly, &new, &visit)
+        self.try_parts(
+            &plan,
+            classes,
+            Proof::MetadataOnly,
+            &new,
+            &|rows, state, _, segment| visit(rows, state, segment),
+            |_, _| true,
+        )
+    }
+
+    /// Collect adapter events and completed entity state in ordered segments.
+    /// Drain each tick's transient events in `visit`. A worker owns the entire
+    /// starting tick, even events before its starting full packet. Entity
+    /// deltas before that packet are handled by the preceding worker only.
+    ///
+    /// The adapter checkpoint must include all persistent event interpretation
+    /// state (such as descriptors) and exclude per-tick output. Events must
+    /// be decoded independently of entity state and joined to entities in
+    /// `visit`. Use completed entity values, not transient lifecycle logs or
+    /// unaudited string tables. `continuous` checks any additional history
+    /// needed by the consumer. Callbacks can run speculatively, so write
+    /// only to the accumulator. A failed audit retries from signon.
+    pub fn collect_event_segments<T: Send>(
+        self,
+        workers: usize,
+        classes: &HashSet<&str>,
+        new: impl Fn() -> T + Sync,
+        visit: impl Fn(&mut T, &ParserState, &mut A) + Sync,
+        continuous: impl Fn(&[T]) -> bool,
+    ) -> Result<Vec<T>, A>
+    where
+        A::Checkpoint: PartialEq,
+    {
+        let plan = self.prepared.segment_plan(workers);
+        if plan.len() > 1
+            && let Ok(Some(parts)) = self.try_parts(
+                &plan,
+                classes,
+                Proof::Events,
+                &new,
+                &|rows, state, adapter, _| visit(rows, state, adapter),
+                |adapter, seed| adapter.checkpoint() == *seed,
+            )
+            && continuous(&parts)
+        {
+            return Ok(parts);
+        }
+        let mut rows = new();
+        self.run_to_end_filtered_with_adapter(classes, |state, adapter| {
+            visit(&mut rows, state, adapter)
+        })?;
+        Ok(vec![rows])
     }
 
     /// Collect tick snapshots of projected entities, auditing metadata and requiring
@@ -469,8 +524,14 @@ where
     ) -> Result<Vec<T>, A> {
         let plan = self.prepared.segment_plan(workers);
         if plan.len() > 1
-            && let Ok(Some(parts)) =
-                self.try_parts(&plan, classes, proof, &new, &|r, s, _| visit(r, s))
+            && let Ok(Some(parts)) = self.try_parts(
+                &plan,
+                classes,
+                proof,
+                &new,
+                &|r, s, _, _| visit(r, s),
+                |_, _| true,
+            )
             && continuous(&parts)
         {
             return Ok(parts);
@@ -486,7 +547,8 @@ where
         classes: &HashSet<&str>,
         proof: Proof,
         new: &(impl Fn() -> T + Sync),
-        visit: &(impl Fn(&mut T, &ParserState, PlaybackSegment) + Sync),
+        visit: &(impl Fn(&mut T, &ParserState, &mut A, PlaybackSegment) + Sync),
+        can_restart: impl Fn(&A, &A::Checkpoint) -> bool + Sync,
     ) -> Result<Option<Vec<T>>, A> {
         if self.prepared.index().has_schema_changes()
             || plan
@@ -521,6 +583,14 @@ where
             if let Some((tables, interval)) = seed {
                 session.restore_keyframe_metadata(tables, interval)?;
             }
+            let (start, skip_before) = if proof == Proof::Events {
+                (
+                    segment.tick_start_offset(),
+                    segment.start_offset().unwrap_or(0),
+                )
+            } else {
+                (segment.start_offset(), 0)
+            };
             let mut observer = if proof == Proof::Active {
                 cut.map(|after| Observer::Slots {
                     after,
@@ -530,13 +600,26 @@ where
                 Some(Observer::Audit {
                     classes: ids.clone(),
                     dirty: true,
+                    skip_before,
                     trace: Trace::default(),
                 })
             };
             let (mut first, mut last) = (None, None);
             let mut rows = new();
             let end = segment.end_tick();
-            if let Some(start) = segment.start_offset().or(prepared.index().stream_start()) {
+            // Compare the warm adapter after the last *owned* tick, before
+            // the boundary prefix. A descriptor change within the prefix is
+            // replayed by both workers and must not conceal an earlier change.
+            let check_tick = if proof == Proof::Events && end != i32::MAX {
+                let ticks = prepared.index().distinct_ticks();
+                ticks
+                    .partition_point(|&tick| tick < end)
+                    .checked_sub(1)
+                    .map(|j| ticks[j])
+            } else {
+                None
+            };
+            if let Some(start) = start.or(prepared.index().stream_start()) {
                 parser.replay_cursor(
                     &mut session.adapter,
                     &mut session.state,
@@ -544,7 +627,7 @@ where
                     segment_replay_end_tick(end.saturating_add(1)),
                     Some(classes),
                     observer.as_mut(),
-                    |state, _| {
+                    |state, adapter| {
                         let overlap = end != i32::MAX && state.tick() == end;
                         if proof != Proof::MetadataOnly {
                             if overlap {
@@ -554,7 +637,15 @@ where
                             }
                         }
                         if !overlap || proof == Proof::MetadataOnly {
-                            visit(&mut rows, state, segment);
+                            visit(&mut rows, state, adapter, segment);
+                            if check_tick == Some(state.tick())
+                                && !can_restart(adapter, &checkpoint)
+                            {
+                                return Err(Error::Parse {
+                                    context: "adapter state changed before an event segment".into(),
+                                }
+                                .into());
+                            }
                         }
                         Ok(())
                     },

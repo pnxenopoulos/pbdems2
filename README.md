@@ -138,6 +138,62 @@ keyframes, and the demo tail; each range can be decoded in an independent
 session. Full-packet segment restarts are exact only for classes that the game
 fully re-keyframes in those snapshots.
 
+### Indexing and event collection
+
+`Demo::index()` and `DemoParser::prepare()` use the available parallelism
+for large recordings, up to 16 scans with at least 8 MiB per planned range.
+Every boundary must line up with the previous scan from the first sync
+command. A failed check retries the continuous scan. Use
+`Demo::index_with_workers(1)` or `DemoParser::prepare_with_workers(adapter,
+tick_interval, 1)` for a serial index when processing many files at once.
+
+`PlaybackSession::collect_event_segments` gives the callback a mutable adapter
+and the completed tick. For example, an adapter with a per-tick event vector
+can drain it into independent output batches.
+
+```rust
+let parts = prepared.session(parser)?.collect_event_segments(
+    4,
+    &classes,
+    Vec::new,
+    |rows, state, adapter| {
+        for event in adapter.events.drain(..) {
+            rows.push(join_event(event, state.tick(), state.entities()));
+        }
+    },
+    |_| true, // Each row depends only on the event and completed tick.
+)?;
+let rows: Vec<_> = parts.into_iter().flatten().collect();
+```
+
+A worker starts reading events at `PlaybackSegment::tick_start_offset()`,
+which can precede its full packet. Its entity replay starts at the full
+packet. The caller receives each tick once, in stream order across batches.
+The adapter checkpoint must implement `PartialEq` and preserve all persistent
+event decoding state, including descriptor changes. Leave transient events
+out of checkpoints. Decode events independently of entity state, then join
+them using completed entities. The callback cannot assume that transient
+change logs are identical at a cold restart.
+
+For history-dependent rows, validate continuity in the last callback.
+If a boundary, baseline, clock, adapter or consumer check fails, the parser
+discards the batches and replays from signon. Callbacks may run again.
+Keep their effects local to the accumulator.
+
+### Borrowing packet data
+
+`CommandFrame::body_or_decode` borrows uncompressed bytes and uses the
+supplied scratch buffer for compressed bodies. Within an adapter,
+`pbdems2::packet::demo_packet_data` borrows the data from a common
+`CDemoPacket` envelope. For a packet-entities message use
+`pbdems2::entity::PacketEntities::from_protobuf`. Both helpers return
+`None` for unsupported layouts or invalid input. In that case pass the
+original payload to the generated decoder and propagate its errors.
+Always apply message size limits first. For example, use
+`context.packet_messages(data)` and `message.payload_or_copy(&mut buf)`.
+The borrowed entity view includes update lengths. Call
+`.with_update_lengths(&[])` if the adapter needs ordinary decoding.
+
 ## Limits and large files
 
 `DecodeLimits` bounds untrusted lengths and counts before allocation. Limit,
@@ -226,3 +282,31 @@ The selection is fixed for the session and remains in its checkpoints. Use a
 fresh session to change it. The filter rejects a different serializer schema;
 the demo index's `has_schema_changes()` can identify files that need full
 decoding. Skipped values still consume their wire data and enforce decode limits.
+
+### Watching selected fields
+
+Use `PropertyFilter::for_tracked_query` to assign mask bits to fields.
+For example, a consumer can refresh health and armor together while
+retaining a team number for lookups.
+
+```rust
+let query = PropertyFilter::for_tracked_query(prepared.initial_state().serializers(), &[
+    ("CCSPlayerPawn", "m_iHealth", 1),
+    ("CCSPlayerPawn", "m_ArmorValue", 1),
+    ("CCSPlayerPawn", "m_iTeamNum", 0),
+]);
+prepared.session_with_properties(parser, query)?.run_to_end(|state| {
+    for change in state.entities().field_changes() {
+        if change.groups & 1 != 0 {
+            refresh(change.id, change.kind, state.entities());
+        }
+    }
+})?;
+```
+
+A mask records a write even when the previous value was equal. A write to
+an ancestor can invalidate a selected descendant. Creating, reactivating,
+leaving or deleting an entity reports all watched groups for its class.
+Notifications include the serial so replacements can be distinguished.
+They expire with the tick. Ordinary queries keep the existing lifecycle
+and updated-index behavior and produce no field notifications.

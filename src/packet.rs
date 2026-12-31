@@ -1,5 +1,9 @@
 //! Game-neutral framing for messages carried inside Source 2 packets.
 
+mod envelope;
+
+pub use envelope::demo_packet_data;
+
 use crate::error::{Error, Result};
 use crate::io::BitReader;
 use crate::limits::DecodeLimits;

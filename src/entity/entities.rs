@@ -13,7 +13,7 @@ use super::field_decoder::{Decoder, FieldDecodeContext};
 use super::field_path;
 use super::field_path::FieldPath;
 use super::field_value::FieldValue;
-use super::properties::{ClassProperties, PropertyFilter};
+use super::properties::{ClassProperties, FieldChange, PropertyFilter};
 use super::serializer_bindings::SerializerBindings;
 use super::serializers::{Serializer, SerializerContainer, SerializerField};
 use super::string_tables::StringTableContainer;
@@ -52,6 +52,11 @@ impl<'a> PacketEntities<'a> {
             has_pvs_vis_bits,
             update_lengths: &[],
         }
+    }
+
+    /// Serialized per-update bit lengths, or an empty slice when absent.
+    pub const fn update_lengths(&self) -> &'a [u8] {
+        self.update_lengths
     }
 
     /// Supply the optional serialized-entities table (one varint bit length per
@@ -382,10 +387,10 @@ impl Entity {
             return self.apply_update::<false>(br, serializer, ctx, fp_buf, None);
         }
         let start = br.position();
-        ctx.read_entity_paths(br, fp_buf)?;
-        let prefix = if PROJECTED && length.is_some() {
-            properties.map_or(fp_buf.len(), |p| p.value_prefix(fp_buf))
+        let prefix = if PROJECTED && let (Some(selected), Some(bits)) = (properties, length) {
+            ctx.projected_paths(br, fp_buf, selected, bits)?
         } else {
+            ctx.read_entity_paths(br, fp_buf)?;
             fp_buf.len()
         };
         let mut paths = fp_buf[..prefix].iter().enumerate();
@@ -778,6 +783,7 @@ pub struct EntityContainer {
     updated: Vec<i32>,
     /// Ordered lifecycle transitions decoded since the last tick callback.
     changes: Vec<EntityChange>,
+    field_changes: Vec<FieldChange>,
 }
 
 impl EntityContainer {
@@ -812,6 +818,7 @@ impl EntityContainer {
             properties.retain_entity(entity);
         }
         self.baseline_cache = BaselineCache::default();
+        self.serializer_bindings.select(&properties);
         self.properties = Some(properties);
         Ok(())
     }
@@ -852,22 +859,7 @@ impl EntityContainer {
                 context: format!("entity index {} out of range", entity.index),
             });
         }
-        let index = entity.index as usize;
-        if index >= self.entities.len() {
-            self.entities.resize_with(index + 1, || None);
-        }
-        let created = EntityChange::from_entity(EntityChangeKind::Created, &entity);
-        let previous = self.entities[index].replace(entity);
-        self.occupied_count += usize::from(previous.is_none());
-        if let Some(previous) = previous.as_ref() {
-            self.changes.push(EntityChange::from_entity(
-                EntityChangeKind::Deleted,
-                previous,
-            ));
-        }
-        self.changes.push(created);
-        self.updated.push(index as i32);
-        Ok(previous)
+        Ok(self.replace_entity(entity.index, entity))
     }
 
     /// Immutable dense slots, including empty positions.
@@ -892,9 +884,11 @@ impl EntityContainer {
     /// Store an entity at its index, growing the slot array as needed.
     #[inline]
     fn put_entity(&mut self, index: i32, entity: Entity) {
-        let Ok(i) = usize::try_from(index) else {
-            return;
-        };
+        self.replace_entity(index, entity);
+    }
+
+    fn replace_entity(&mut self, index: i32, entity: Entity) -> Option<Entity> {
+        let i = usize::try_from(index).ok()?;
         if i >= self.entities.len() {
             self.entities.resize_with(i + 1, || None);
         }
@@ -902,13 +896,25 @@ impl EntityContainer {
         let previous = self.entities[i].replace(entity);
         self.occupied_count += usize::from(previous.is_none());
         if let Some(previous) = previous.as_ref() {
-            self.changes.push(EntityChange::from_entity(
+            self.lifecycle(EntityChange::from_entity(
                 EntityChangeKind::Deleted,
                 previous,
             ));
         }
-        self.changes.push(created);
+        self.lifecycle(created);
         self.updated.push(index);
+        previous
+    }
+
+    fn lifecycle(&mut self, change: EntityChange) {
+        if let Some(properties) = self
+            .properties
+            .as_ref()
+            .and_then(|p| p.get(&change.class_name))
+        {
+            properties.notify(&change, &[], &mut self.field_changes);
+        }
+        self.changes.push(change);
     }
 
     /// Empty an entity's slot without recording why it was removed.
@@ -926,7 +932,7 @@ impl EntityContainer {
     #[inline]
     fn delete_entity(&mut self, index: i32) {
         if let Some(entity) = self.take_entity(index) {
-            self.changes.push(EntityChange::from_entity(
+            self.lifecycle(EntityChange::from_entity(
                 EntityChangeKind::Deleted,
                 &entity,
             ));
@@ -1020,7 +1026,11 @@ impl EntityContainer {
             limits.max_packet_entity_updates(),
         )?;
         let has_pvs_vis_bits = msg.has_pvs_vis_bits;
-        self.serializer_bindings.refresh(class_info, serializers);
+        if self.serializer_bindings.refresh(class_info, serializers)
+            && let Some(filter) = &self.properties
+        {
+            self.serializer_bindings.select(filter);
+        }
         let entity_data = msg.entity_data;
         let mut br = BitReader::new(entity_data);
         let mut lengths = (FILTERED && !msg.update_lengths.is_empty())
@@ -1136,7 +1146,7 @@ impl EntityContainer {
             Some(EntityChange::from_entity(EntityChangeKind::LeftPvs, e))
         });
         if let Some(change) = change {
-            self.changes.push(change);
+            self.lifecycle(change);
         }
     }
 
@@ -1239,9 +1249,14 @@ impl EntityContainer {
             context: format!("unknown class_id {class_id}"),
         })?;
 
-        let serializer = self
+        let (serializer, properties) = self
             .serializer_bindings
-            .get(class_id, &class_entry.network_name, serializers)
+            .resolve(
+                class_id,
+                &class_entry.network_name,
+                serializers,
+                self.properties.as_ref(),
+            )
             .ok_or_else(|| Error::Parse {
                 context: format!("no serializer for {}", class_entry.network_name),
             })?;
@@ -1257,13 +1272,6 @@ impl EntityContainer {
             return Ok(());
         }
 
-        let properties = if PROJECTED {
-            self.properties
-                .as_ref()
-                .and_then(|filter| filter.get(&class_entry.network_name))
-        } else {
-            None
-        };
         let mut entity = Entity::new(index, class_id, Arc::clone(&class_entry.network_name));
         entity.serial = serial;
         // Pre-size the field map to the class's field count: a create applies the
@@ -1335,20 +1343,18 @@ impl EntityContainer {
             };
             entity.active = true;
 
-            let serializer = self
+            let (serializer, properties) = self
                 .serializer_bindings
-                .get(entity.class_id, &entity.class_name, serializers)
+                .resolve(
+                    entity.class_id,
+                    &entity.class_name,
+                    serializers,
+                    self.properties.as_ref(),
+                )
                 .ok_or_else(|| Error::Parse {
                     context: format!("no serializer for {}", entity.class_name),
                 })?;
 
-            let properties = if PROJECTED {
-                self.properties
-                    .as_ref()
-                    .and_then(|filter| filter.get(&entity.class_name))
-            } else {
-                None
-            };
             entity.apply_framed_update::<PROJECTED>(
                 br,
                 serializer,
@@ -1357,7 +1363,11 @@ impl EntityContainer {
                 properties,
                 length,
             )?;
-            EntityChange::from_entity(kind, entity)
+            let change = EntityChange::from_entity(kind, entity);
+            if let Some(selected) = properties {
+                selected.notify(&change, fp_buf, &mut self.field_changes);
+            }
+            change
         };
         self.updated.push(index);
         self.changes.push(change);
@@ -1454,6 +1464,12 @@ impl EntityContainer {
         &self.changes
     }
 
+    /// Ordered notifications since the last tick for a
+    /// [PropertyFilter::for_tracked_query] projection. Empty for other queries.
+    pub fn field_changes(&self) -> &[FieldChange] {
+        &self.field_changes
+    }
+
     /// Clear only the legacy created-or-updated index list.
     ///
     /// This keeps the existing [Self::updated_indices] behavior. Use
@@ -1462,15 +1478,16 @@ impl EntityContainer {
         self.updated.clear();
     }
 
-    /// Clear only the entity lifecycle log.
+    /// Clear both the entity lifecycle and watched field logs.
     pub fn clear_entity_changes(&mut self) {
         self.changes.clear();
+        self.field_changes.clear();
     }
 
     /// Clear all per-tick entity tracking after a consumer callback.
     pub fn clear_tick_changes(&mut self) {
         self.updated.clear();
-        self.changes.clear();
+        self.clear_entity_changes();
     }
 
     /// Number of slotted entities (active or dormant), in constant time.

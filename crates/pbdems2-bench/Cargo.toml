@@ -70,3 +70,7 @@ harness = false
 [[bench]]
 name = "serializer_access"
 harness = false
+
+[[bench]]
+name = "selective"
+harness = false
