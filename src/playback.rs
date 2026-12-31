@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+#[cfg(test)]
+mod event_tests;
 mod prepared;
 mod restart;
 
@@ -688,7 +690,7 @@ impl<'a> DemoParser<'a> {
                 }
                 _ => {}
             }
-            frame.decode_body(&mut body).map_err(A::Error::from)?;
+            let payload = frame.body_or_decode(&mut body).map_err(A::Error::from)?;
             let mut context = CommandContext {
                 observation: None,
                 state: &mut state,
@@ -697,7 +699,7 @@ impl<'a> DemoParser<'a> {
                 limits,
                 class_filter: None,
             };
-            adapter.handle_command(&frame, &body, &mut context)?;
+            adapter.handle_command(&frame, payload, &mut context)?;
         }
 
         state.require_initialized().map_err(A::Error::from)?;
@@ -774,7 +776,7 @@ impl<'a> DemoParser<'a> {
                 break;
             }
 
-            frame.decode_body(&mut body).map_err(A::Error::from)?;
+            let payload = frame.body_or_decode(&mut body).map_err(A::Error::from)?;
             let mut context = CommandContext {
                 observation: observer.as_deref_mut().map(|o| o.command(&frame, state)),
                 state,
@@ -783,7 +785,7 @@ impl<'a> DemoParser<'a> {
                 limits,
                 class_filter,
             };
-            adapter.handle_command(&frame, &body, &mut context)?;
+            adapter.handle_command(&frame, payload, &mut context)?;
         }
 
         if !emitted_final_tick && last_tick.is_some_and(|tick| tick >= 0) {

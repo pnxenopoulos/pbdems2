@@ -2,6 +2,26 @@
 
 Notable pbdems2 changes live here.
 
+## v0.4.6
+
+- Index large recordings in parallel and check that each scan ends exactly at
+  the next command boundary. Fall back to serial indexing on uncertainty.
+  Expose the first command of each keyframe tick and an explicit worker budget.
+- Add `PlaybackSession::collect_event_segments` to collect adapter events and
+  entity state together in tick order. Include events before the full packet
+  on a boundary tick and retry from signon if restart checks fail.
+- Cache complete field lists up to 120 bits when a framed update contains
+  no selected values. Check the selection, frame length and encoded paths
+  through the finish operation before skipping a repeated update. Bind
+  projections alongside serializers so entity updates avoid repeated
+  class-name lookups.
+- Borrow uncompressed command bodies during playback. Add optional borrowed
+  readers for packet data, entity data and update lengths with an explicit
+  fallback to the adapter's generated protobuf decoder.
+- Add `PropertyFilter::for_tracked_query` and `EntityContainer::field_changes`
+  for opt-in field group notifications, including lifecycle transitions and
+  invalidation by a parent field.
+
 ## v0.4.5
 
 - Reuse short field-path lists across full, projected and skipped entity

@@ -16,6 +16,8 @@ mod properties;
 mod quantized_float;
 mod serializer_bindings;
 mod serializers;
+#[cfg(test)]
+mod skip_tests;
 mod string_tables;
 
 pub use class_info::{ClassEntry, ClassInfo};
@@ -29,7 +31,7 @@ pub use field_decoder::{
     FieldSpecialDescriptor, PreciseQAngleMode, get_field_metadata,
 };
 pub use field_value::FieldValue;
-pub use properties::PropertyFilter;
+pub use properties::{FieldChange, PropertyFilter};
 pub use quantized_float::QuantizedFloat;
 pub use serializers::{
     FieldType, FlattenedField, FlattenedSerializer, FlattenedSerializerDefinition, Serializer,

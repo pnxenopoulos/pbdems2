@@ -1,3 +1,5 @@
+mod index;
+
 use crate::error::{Error, Result};
 use crate::io::ByteReader;
 use crate::limits::DecodeLimits;
@@ -63,11 +65,14 @@ pub mod command {
 pub struct CommandPosition {
     offset: usize,
     tick: i32,
+    tick_start: usize,
 }
 
 impl CommandPosition {
-    pub(crate) const fn new(offset: usize, tick: i32) -> Self {
-        Self { offset, tick }
+    /// First command of the uninterrupted tick containing this keyframe.
+    /// Events may occur between this position and [Self::offset].
+    pub const fn tick_start(&self) -> usize {
+        self.tick_start
     }
 
     /// Absolute byte offset from the beginning of the demo file.
@@ -159,6 +164,16 @@ impl<'a> CommandFrame<'a> {
     /// Encoded body bytes as stored in the demo.
     pub const fn encoded_body(&self) -> &'a [u8] {
         self.encoded_body
+    }
+
+    /// Borrow an uncompressed command directly or decompress into reusable scratch.
+    /// The command iterator has already validated the encoded size.
+    pub fn body_or_decode<'b>(&'b self, scratch: &'b mut Vec<u8>) -> Result<&'b [u8]> {
+        if !self.header.compressed {
+            return Ok(self.encoded_body);
+        }
+        self.decode_body(scratch)?;
+        Ok(scratch)
     }
 
     /// Copy or decompress the body into a reusable output buffer.
@@ -319,50 +334,6 @@ impl<'a> Demo<'a> {
             });
         }
         Ok(CommandIter::new(&self.data[offset..], offset, self.limits))
-    }
-
-    /// Build the header-only seek index.
-    pub fn index(&self) -> Result<DemoIndex> {
-        let mut index = DemoIndex::default();
-        let mut past_sync = false;
-        let mut last_tick = None;
-        let mut previous_command_tick = None;
-
-        for frame in self.commands() {
-            let frame = frame?;
-            let header = frame.header();
-            if past_sync {
-                index.tick_regression |=
-                    previous_command_tick.is_some_and(|tick| header.tick < tick);
-                previous_command_tick = Some(header.tick);
-            }
-            if header.cmd == command::SYNC_TICK {
-                if !past_sync {
-                    index.stream_start = Some(frame.end_offset());
-                }
-                past_sync = true;
-                continue;
-            }
-            if header.cmd == command::STOP {
-                break;
-            }
-            if !past_sync {
-                continue;
-            }
-            index.schema_changes |=
-                matches!(header.cmd, command::SEND_TABLES | command::CLASS_INFO);
-            if header.cmd == command::FULL_PACKET {
-                index
-                    .full_packets
-                    .push(CommandPosition::new(frame.offset(), header.tick));
-            }
-            if header.tick >= 0 && last_tick != Some(header.tick) {
-                index.distinct_ticks.push(header.tick);
-                last_tick = Some(header.tick);
-            }
-        }
-
-        Ok(index)
     }
 }
 

@@ -37,6 +37,7 @@ struct DemoIdentity {
 #[non_exhaustive]
 pub struct PlaybackSegment {
     start_offset: Option<usize>,
+    tick_start: Option<usize>,
     end_tick: i32,
 }
 
@@ -47,6 +48,12 @@ impl PlaybackSegment {
     /// baseline instead.
     pub const fn start_offset(&self) -> Option<usize> {
         self.start_offset
+    }
+
+    /// First command on the starting keyframe tick, or None for signon.
+    /// The prefix up to [Self::start_offset] can carry events and metadata.
+    pub const fn tick_start_offset(&self) -> Option<usize> {
+        self.tick_start
     }
 
     /// Exclusive tick boundary passed to segmented playback.
@@ -122,6 +129,7 @@ impl<A: CheckpointAdapter> PreparedPlayback<A> {
         (0..count)
             .map(|i| PlaybackSegment {
                 start_offset: (i != 0).then(|| full_packets[boundary_index(i)].offset()),
+                tick_start: (i != 0).then(|| full_packets[boundary_index(i)].tick_start()),
                 end_tick: if i == count - 1 {
                     i32::MAX
                 } else {
@@ -578,10 +586,10 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
                 self.state.clear_tick_changes();
             }
             self.state.tick = frame.header().tick;
-            frame.decode_body(&mut body)?;
+            let payload = frame.body_or_decode(&mut body)?;
             self.adapter.handle_command(
                 &frame,
-                &body,
+                payload,
                 &mut super::CommandContext {
                     observation: observer
                         .as_deref_mut()
@@ -605,11 +613,25 @@ impl<'demo> DemoParser<'demo> {
     /// DEM_SyncTick without requiring it or its scratch buffers to be cloned.
     pub fn prepare<A: CheckpointAdapter>(
         &self,
-        mut adapter: A,
+        adapter: A,
         default_tick_interval: f32,
     ) -> std::result::Result<PreparedPlayback<A>, A::Error> {
+        self.prepare_with_workers(adapter, default_tick_interval, self.demo.index_workers())
+    }
+
+    /// Like [Self::prepare] with an explicit command-indexing budget.
+    /// Pass one when parallelizing across recordings instead of within a file.
+    pub fn prepare_with_workers<A: CheckpointAdapter>(
+        &self,
+        mut adapter: A,
+        default_tick_interval: f32,
+        workers: usize,
+    ) -> std::result::Result<PreparedPlayback<A>, A::Error> {
         let (initial_state, stream_start) = self.initialize(&mut adapter, default_tick_interval)?;
-        let index = self.demo.index().map_err(A::Error::from)?;
+        let index = self
+            .demo
+            .index_with_workers(workers)
+            .map_err(A::Error::from)?;
         if stream_start != index.stream_start() {
             return Err(A::Error::from(Error::Parse {
                 context: "signon stream start did not match the command index".into(),

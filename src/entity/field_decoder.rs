@@ -4,8 +4,10 @@ use crate::limits::DecodeLimits;
 
 use super::field_path::{FieldPath, read_field_paths_with_limits};
 use super::field_value::FieldValue;
+use super::properties::ClassProperties;
 use super::quantized_float::QuantizedFloat;
 use super::serializers::TypeShape;
+use std::sync::Arc;
 
 // Store only complete path lists, independent of the serializer and filter.
 #[derive(Default)]
@@ -17,6 +19,16 @@ struct CachedPaths {
 
 const LOOKAHEAD_BITS: usize = 56;
 
+// Unlike CachedPaths these entries depend on the exact property selection.
+// Keep the identity alive even if a caller reuses the context with a new filter.
+#[derive(Default)]
+struct SkippedUpdate {
+    mask: u128,
+    bits: u128,
+    selection: Option<Arc<()>>,
+    length: u32,
+}
+
 /// Mutable state shared across field decoders during a single parse pass.
 pub struct FieldDecodeContext {
     /// Current tick interval; used by the simulation-time decoder.
@@ -25,6 +37,7 @@ pub struct FieldDecodeContext {
     pub string_buf: Vec<u8>,
     limits: DecodeLimits,
     path_cache: Vec<CachedPaths>,
+    skipped: Vec<SkippedUpdate>,
 }
 
 impl FieldDecodeContext {
@@ -40,12 +53,68 @@ impl FieldDecodeContext {
             string_buf: Vec::with_capacity(512),
             limits,
             path_cache: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 
     /// Resource limits enforced by field and entity decoding.
     pub const fn limits(&self) -> DecodeLimits {
         self.limits
+    }
+
+    /// Return the number of paths whose values must be visited. On a cache
+    /// hit the whole frame has already been consumed and the buffer is empty.
+    pub(super) fn projected_paths(
+        &mut self,
+        br: &mut BitReader,
+        buf: &mut Vec<FieldPath>,
+        selected: &ClassProperties,
+        length: u32,
+    ) -> Result<usize> {
+        let start = br.position();
+        let bytes = &br.data()[start / 8..];
+        if bytes.len() < 16 || length as usize > br.bits_remaining() {
+            self.read_entity_paths(br, buf)?;
+            return Ok(selected.value_prefix(buf));
+        }
+        let word = u128::from_le_bytes(bytes[..16].try_into().unwrap()) >> (start % 8);
+        if self.skipped.is_empty() {
+            self.skipped.resize_with(256, SkippedUpdate::default);
+        }
+        let slot = ((word as u16 as u32 ^ length.rotate_left(16)).wrapping_mul(0x9e37_79b9) >> 24)
+            as usize;
+        let entry = &self.skipped[slot];
+        if entry.length == length
+            && word & entry.mask == entry.bits
+            && entry
+                .selection
+                .as_ref()
+                .is_some_and(|id| Arc::ptr_eq(id, &selected.identity))
+        {
+            br.skip_bits(length as usize)?;
+            buf.clear();
+            return Ok(0);
+        }
+        self.read_entity_paths(br, buf)?;
+        let prefix = selected.value_prefix(buf);
+        let consumed = br.position() - start;
+        // A 16-byte load includes at least 120 bits at any alignment. Match
+        // through Finish, never just a prefix or a hash of the paths.
+        if prefix == 0 && !buf.is_empty() && consumed <= 120 && consumed <= length as usize {
+            let mask = (1u128 << consumed) - 1;
+            let entry = &mut self.skipped[slot];
+            entry.mask = mask;
+            entry.bits = word & mask;
+            entry.length = length;
+            if !entry
+                .selection
+                .as_ref()
+                .is_some_and(|id| Arc::ptr_eq(id, &selected.identity))
+            {
+                entry.selection = Some(Arc::clone(&selected.identity));
+            }
+        }
+        Ok(prefix)
     }
 
     pub(super) fn read_entity_paths(

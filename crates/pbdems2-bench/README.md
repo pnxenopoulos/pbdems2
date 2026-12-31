@@ -6,6 +6,7 @@ checked-in path-only captures. No game protobufs or demo downloads are needed.
 | Target | Coverage |
 | --- | --- |
 | `io` | Fixed-width reads, bit widths, varints, coordinates |
+| `selective` | Serial and parallel indexing of a 32 MiB stream, short and long framed skips, watched writes |
 | `demo` | Headers, command iteration, seek indexes, copies, Snappy size and entropy |
 | `packet` | Inner framing, borrowed/copied payloads, bulk reads at four alignments, short tails |
 | `decoders` | Decoding and skipping numeric, string, vector, and angle fields |
