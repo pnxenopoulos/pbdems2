@@ -390,25 +390,13 @@ impl StringTable {
                     br.read_bytes(&mut user_data_buf[..size])?;
 
                     if is_compressed {
-                        let decomp_len = snap::raw::decompress_len(&user_data_buf[..size])
-                            .map_err(|e| Error::Decompress(e.to_string()))?;
-                        limits.ensure(
+                        limits.decompress_into(
+                            &user_data_buf[..size],
+                            &mut user_data_uncompressed_buf,
                             "decompressed string-table user data",
-                            decomp_len,
                             limits.max_string_table_user_data_bytes(),
                         )?;
-                        user_data_uncompressed_buf.clear();
-                        user_data_uncompressed_buf
-                            .try_reserve(decomp_len)
-                            .map_err(|_| Error::Allocation {
-                                resource: "decompressed string-table user data",
-                                requested: decomp_len,
-                            })?;
-                        user_data_uncompressed_buf.resize(decomp_len, 0);
-                        snap::raw::Decoder::new()
-                            .decompress(&user_data_buf[..size], &mut user_data_uncompressed_buf)
-                            .map_err(|e| Error::Decompress(e.to_string()))?;
-                        Some(user_data_uncompressed_buf[..decomp_len].to_vec())
+                        Some(user_data_uncompressed_buf.clone())
                     } else {
                         Some(user_data_buf[..size].to_vec())
                     }
@@ -488,24 +476,13 @@ impl StringTableContainer {
         table.track_changes = msg.track_changes;
 
         let string_data = if msg.data_compressed {
-            let decompressed_len = snap::raw::decompress_len(&msg.string_data)
-                .map_err(|error| Error::Decompress(error.to_string()))?;
-            limits.ensure(
+            let mut output = Vec::new();
+            limits.decompress_into(
+                &msg.string_data,
+                &mut output,
                 "decompressed string-table data",
-                decompressed_len,
                 limits.max_decompressed_string_table_bytes(),
             )?;
-            let mut output = Vec::new();
-            output
-                .try_reserve(decompressed_len)
-                .map_err(|_| Error::Allocation {
-                    resource: "decompressed string-table data",
-                    requested: decompressed_len,
-                })?;
-            output.resize(decompressed_len, 0);
-            snap::raw::Decoder::new()
-                .decompress(&msg.string_data, &mut output)
-                .map_err(|error| Error::Decompress(error.to_string()))?;
             output
         } else {
             msg.string_data
@@ -586,10 +563,6 @@ impl StringTableContainer {
                         table.dirty.push(index);
                     }
                 } else {
-                    table.entries.resize_with(index, || StringTableEntry {
-                        string: None,
-                        user_data: None,
-                    });
                     table.entries.push(entry);
                     table.dirty.push(index);
                 }

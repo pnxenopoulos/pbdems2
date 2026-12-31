@@ -2,8 +2,20 @@ use crate::error::{Error, Result};
 use crate::io::BitReader;
 use crate::limits::DecodeLimits;
 
+use super::field_path::{FieldPath, read_field_paths_with_limits};
 use super::field_value::FieldValue;
 use super::quantized_float::QuantizedFloat;
+use super::serializers::TypeShape;
+
+// Store only complete path lists, independent of the serializer and filter.
+#[derive(Default)]
+struct CachedPaths {
+    mask: u64,
+    key: u64,
+    paths: Vec<FieldPath>,
+}
+
+const LOOKAHEAD_BITS: usize = 56;
 
 /// Mutable state shared across field decoders during a single parse pass.
 pub struct FieldDecodeContext {
@@ -12,6 +24,7 @@ pub struct FieldDecodeContext {
     /// Reusable buffer for string decoding (avoids per-field allocations).
     pub string_buf: Vec<u8>,
     limits: DecodeLimits,
+    path_cache: Vec<CachedPaths>,
 }
 
 impl FieldDecodeContext {
@@ -26,12 +39,49 @@ impl FieldDecodeContext {
             tick_interval,
             string_buf: Vec::with_capacity(512),
             limits,
+            path_cache: Vec::new(),
         }
     }
 
     /// Resource limits enforced by field and entity decoding.
     pub const fn limits(&self) -> DecodeLimits {
         self.limits
+    }
+
+    pub(super) fn read_entity_paths(
+        &mut self,
+        br: &mut BitReader,
+        buf: &mut Vec<FieldPath>,
+    ) -> Result<()> {
+        if br.bits_remaining() < LOOKAHEAD_BITS {
+            return read_field_paths_with_limits(br, buf, &self.limits);
+        }
+        if self.path_cache.is_empty() {
+            self.path_cache.resize_with(256, CachedPaths::default);
+        }
+
+        let word = br.peek_bits(LOOKAHEAD_BITS)?;
+        // Hash the first 16 bits to choose a slot. Only an exact match through
+        // the finish opcode can reuse a list, even when value bits differ.
+        let index = (u32::from(word as u16).wrapping_mul(0x9e37_79b9) >> 24) as usize;
+        let entry = &mut self.path_cache[index];
+        if entry.mask != 0 && word & entry.mask == entry.key {
+            br.skip_bits(entry.mask.trailing_ones() as usize)?;
+            buf.clone_from(&entry.paths);
+            return Ok(());
+        }
+
+        let start = br.position();
+        read_field_paths_with_limits(br, buf, &self.limits)?;
+        let bits = br.position() - start;
+        // Limits are immutable for the lifetime of this decode context.
+        // Each path consumes at least one bit, so the bit budget also bounds the list.
+        if bits <= LOOKAHEAD_BITS {
+            entry.mask = (1 << bits) - 1;
+            entry.key = word & entry.mask;
+            entry.paths.clone_from(buf);
+        }
+        Ok(())
     }
 
     /// Update the tick interval used by simulation-time fields.
@@ -570,6 +620,20 @@ impl Default for FieldMetadata {
 }
 
 impl FieldMetadata {
+    fn scalar(decoder: Decoder) -> Self {
+        Self {
+            decoder,
+            special: None,
+        }
+    }
+
+    fn pointer() -> Self {
+        Self {
+            decoder: Decoder::Bool,
+            special: Some(FieldSpecialDescriptor::Pointer),
+        }
+    }
+
     /// Returns `true` for variable-length arrays of either element kind.
     pub fn is_dynamic_array(&self) -> bool {
         matches!(
@@ -623,46 +687,6 @@ impl FieldMetadata {
     }
 }
 
-/// Build a float decoder based on field properties.
-fn build_f32_decoder(
-    var_name: &str,
-    bit_count: Option<i32>,
-    low_value: Option<f32>,
-    high_value: Option<f32>,
-    encode_flags: Option<i32>,
-    var_encoder: Option<&str>,
-) -> Decoder {
-    // Simulation time special case
-    if var_name == "m_flSimulationTime" || var_name == "m_flAnimTime" {
-        return Decoder::F32SimulationTime;
-    }
-
-    // Check var_encoder
-    if let Some(encoder) = var_encoder {
-        match encoder {
-            "coord" => return Decoder::F32Coord,
-            "normal" => return Decoder::F32Normal,
-            _ => {}
-        }
-    }
-
-    let bc = bit_count.unwrap_or(0);
-    if bc == 0 || bc == 32 {
-        return Decoder::F32NoScale;
-    }
-
-    // Quantized float
-    match QuantizedFloat::new(
-        bc,
-        encode_flags.unwrap_or(0),
-        low_value.unwrap_or(0.0),
-        high_value.unwrap_or(0.0),
-    ) {
-        Ok(qf) => Decoder::F32Quantized(qf),
-        Err(_) => Decoder::F32NoScale,
-    }
-}
-
 /// Determine the [`FieldMetadata`] (decoder + special descriptor) for a serializer field.
 ///
 /// This is the main dispatch function that maps Source 2 network field descriptions
@@ -699,315 +723,162 @@ pub fn get_field_metadata(
     var_encoder: Option<&str>,
     has_field_serializer: bool,
 ) -> FieldMetadata {
-    // Some games transmit a configured ammo field as `ammo + 1`
-    // regardless of the field's declared integer type.
-    if profile.ammo_field == Some(var_name) {
-        return FieldMetadata {
-            decoder: Decoder::Ammo,
-            special: None,
-        };
+    FieldEncoding {
+        profile,
+        var_name,
+        bit_count,
+        low_value,
+        high_value,
+        encode_flags,
+        var_encoder,
+        has_field_serializer,
     }
+    .metadata(TypeShape::parse(var_type))
+}
 
-    // Parse the type to determine category
-    let trimmed = var_type.trim();
+/// Wire options stay the same when resolving a nested element type.
+pub(super) struct FieldEncoding<'a> {
+    pub(super) profile: DecodeProfile,
+    pub(super) var_name: &'a str,
+    pub(super) bit_count: Option<i32>,
+    pub(super) low_value: Option<f32>,
+    pub(super) high_value: Option<f32>,
+    pub(super) encode_flags: Option<i32>,
+    pub(super) var_encoder: Option<&'a str>,
+    pub(super) has_field_serializer: bool,
+}
 
-    // Pointer types
-    if trimmed.ends_with('*') {
-        return FieldMetadata {
-            decoder: Decoder::Bool,
-            special: Some(FieldSpecialDescriptor::Pointer),
-        };
-    }
-
-    // Array types: type[length]
-    if let Some(bracket_pos) = trimmed.find('[')
-        && trimmed.ends_with(']')
-    {
-        let base = trimmed[..bracket_pos].trim();
-        let len_str = trimmed[bracket_pos + 1..trimmed.len() - 1].trim();
-
-        // char[N] is a string
-        if base == "char" {
-            return FieldMetadata {
-                decoder: Decoder::String,
-                special: None,
-            };
+impl FieldEncoding<'_> {
+    pub(super) fn metadata(&self, shape: TypeShape<'_>) -> FieldMetadata {
+        // A configured ammo field is encoded as ammo + 1 regardless of type.
+        if self.profile.ammo_field == Some(self.var_name) {
+            return FieldMetadata::scalar(Decoder::Ammo);
         }
-
-        let length = match len_str.parse::<usize>() {
-            Ok(length) => length,
-            Err(_) => profile
-                .symbolic_array_lengths
-                .iter()
-                .find_map(|(symbol, length)| (*symbol == len_str).then_some(*length))
-                .unwrap_or(64),
-        };
-
-        let inner = get_field_metadata(
-            profile,
-            base,
-            var_name,
-            bit_count,
-            low_value,
-            high_value,
-            encode_flags,
-            var_encoder,
-            has_field_serializer,
-        );
-
-        return FieldMetadata {
-            decoder: inner.decoder,
-            special: Some(FieldSpecialDescriptor::FixedArray { length }),
-        };
+        match shape {
+            TypeShape::Pointer(_) => FieldMetadata::pointer(),
+            TypeShape::Array("char", _) => FieldMetadata::scalar(Decoder::String),
+            TypeShape::Array(base, count) => {
+                let length = count.parse().unwrap_or_else(|_| {
+                    self.profile
+                        .symbolic_array_lengths
+                        .iter()
+                        .find_map(|(symbol, length)| (*symbol == count).then_some(*length))
+                        .unwrap_or(64)
+                });
+                FieldMetadata {
+                    decoder: self.metadata(TypeShape::parse(base)).decoder,
+                    special: Some(FieldSpecialDescriptor::FixedArray { length }),
+                }
+            }
+            TypeShape::Generic(
+                "CNetworkUtlVectorBase" | "CUtlVectorEmbeddedNetworkVar" | "CUtlVector",
+                inner,
+            ) => {
+                let special = if self.has_field_serializer {
+                    FieldSpecialDescriptor::DynamicSerializerArray
+                } else {
+                    FieldSpecialDescriptor::DynamicArray {
+                        inner_decoder: self.metadata(TypeShape::parse(inner)).decoder,
+                    }
+                };
+                FieldMetadata {
+                    decoder: Decoder::U64,
+                    special: Some(special),
+                }
+            }
+            TypeShape::Generic(base, _) => self.metadata(TypeShape::parse(base)),
+            TypeShape::Scalar(base) => self.base_metadata(base),
+        }
     }
 
-    // Generic/template types: CNetworkUtlVectorBase< T >
-    if let Some(angle_pos) = trimmed.find('<')
-        && let Some(close_pos) = trimmed.rfind('>')
-    {
-        let base = trimmed[..angle_pos].trim();
-        let inner_type = trimmed[angle_pos + 1..close_pos].trim();
-
-        let is_vector_base = matches!(
-            base,
-            "CNetworkUtlVectorBase" | "CUtlVectorEmbeddedNetworkVar" | "CUtlVector"
-        );
-
-        if is_vector_base {
-            if has_field_serializer {
+    fn base_metadata(&self, base: &str) -> FieldMetadata {
+        let profile = &self.profile;
+        if profile.pointer_types.contains(&base) {
+            return FieldMetadata::pointer();
+        }
+        // Apply fixed8 to individual elements, after resolving the array shape.
+        let decoder = match base {
+            "int8" | "int16" | "int32" | "int64" if self.var_encoder == Some("fixed8") => {
+                Decoder::I64Fixed8
+            }
+            _ if self.var_encoder == Some("fixed8") => Decoder::U64Fixed8,
+            "int8" | "int16" | "int32" | "int64" => Decoder::I64,
+            "bool" => Decoder::Bool,
+            "float32" | "CNetworkedQuantizedFloat" | "GameTime_t" => self.float_decoder(),
+            // Pointer types: entity body/component handles transmitted as a
+            // single boolean "present" flag on the wire.
+            "CBodyComponentBaseAnimating"
+            | "CBodyComponentBaseAnimatingOverlay"
+            | "CBodyComponentBaseModelEntity"
+            | "CBodyComponent"
+            | "CBodyComponentSkeletonInstance"
+            | "CBodyComponentPoint"
+            | "CLightComponent"
+            | "CRenderComponent"
+            | "C_BodyComponentBaseAnimating"
+            | "C_BodyComponentBaseAnimatingOverlay"
+            | "CPhysicsComponent" => return FieldMetadata::pointer(),
+            "CUtlSymbolLarge" | "CUtlString" | "CGlobalSymbol" => Decoder::String,
+            "char" => match profile.bare_char {
+                BareCharEncoding::NullTerminatedString => Decoder::String,
+                BareCharEncoding::UnsignedVarint => Decoder::U64,
+            },
+            "CUtlBinaryBlock" => Decoder::BinaryBlock,
+            "Quaternion" | "CTransform" => Decoder::FloatVecN {
+                count: if base == "CTransform" { 6 } else { 4 },
+                inner: Box::new(self.float_decoder()),
+            },
+            "QAngle" => {
+                let bit_count = self.bit_count.unwrap_or(0) as usize;
+                match self.var_encoder {
+                    Some("qangle_pitch_yaw") if profile.pitch_yaw_qangles => {
+                        Decoder::QAnglePitchYaw { bit_count }
+                    }
+                    Some("qangle_precise") => match profile.precise_qangle {
+                        PreciseQAngleMode::Centered => Decoder::QAnglePrecise,
+                        PreciseQAngleMode::Raw => Decoder::QAnglePreciseRaw,
+                    },
+                    _ if bit_count != 0 => Decoder::QAngleBitCount { bit_count },
+                    _ => Decoder::QAngleCoord,
+                }
+            }
+            "Vector" | "VectorWS" if self.var_encoder == Some("normal") => Decoder::Vector3Normal,
+            "Vector" | "VectorWS" => Decoder::Vector3(Box::new(self.float_decoder())),
+            "Vector2D" => Decoder::Vector2(Box::new(self.float_decoder())),
+            "Vector4D" => Decoder::Vector4(Box::new(self.float_decoder())),
+            _ if profile.dynamic_serializer_types.contains(&base) => {
                 return FieldMetadata {
                     decoder: Decoder::U64,
                     special: Some(FieldSpecialDescriptor::DynamicSerializerArray),
                 };
             }
-
-            let inner = get_field_metadata(
-                profile,
-                inner_type,
-                var_name,
-                bit_count,
-                low_value,
-                high_value,
-                encode_flags,
-                var_encoder,
-                has_field_serializer,
-            );
-
-            return FieldMetadata {
-                decoder: Decoder::U64,
-                special: Some(FieldSpecialDescriptor::DynamicArray {
-                    inner_decoder: inner.decoder,
-                }),
-            };
-        }
-
-        // For non-vector templates, decode as the base type
-        return get_field_metadata(
-            profile,
-            base,
-            var_name,
-            bit_count,
-            low_value,
-            high_value,
-            encode_flags,
-            var_encoder,
-            has_field_serializer,
-        );
-    }
-
-    if profile.pointer_types.contains(&trimmed) {
-        return FieldMetadata {
-            decoder: Decoder::Bool,
-            special: Some(FieldSpecialDescriptor::Pointer),
+            _ if self.var_encoder == Some("fixed64") => Decoder::U64Fixed64,
+            _ => Decoder::U64,
         };
+        FieldMetadata::scalar(decoder)
     }
 
-    // Apply the wire encoder to scalar values after resolving array elements.
-    if var_encoder == Some("fixed8") {
-        return FieldMetadata {
-            decoder: match trimmed {
-                "int8" | "int16" | "int32" | "int64" => Decoder::I64Fixed8,
-                _ => Decoder::U64Fixed8,
-            },
-            special: None,
-        };
-    }
-
-    // Identify the base type
-    match trimmed {
-        // Primitives
-        "int8" | "int16" | "int32" | "int64" => FieldMetadata {
-            decoder: Decoder::I64,
-            special: None,
-        },
-
-        "bool" => FieldMetadata {
-            decoder: Decoder::Bool,
-            special: None,
-        },
-
-        "float32" | "CNetworkedQuantizedFloat" | "GameTime_t" => {
-            let decoder = build_f32_decoder(
-                var_name,
-                bit_count,
-                low_value,
-                high_value,
-                encode_flags,
-                var_encoder,
-            );
-            FieldMetadata {
-                decoder,
-                special: None,
-            }
+    fn float_decoder(&self) -> Decoder {
+        if matches!(self.var_name, "m_flSimulationTime" | "m_flAnimTime") {
+            return Decoder::F32SimulationTime;
         }
-
-        // Pointer types: entity body/component handles transmitted as a
-        // single boolean "present" flag on the wire.
-        "CBodyComponentBaseAnimating"
-        | "CBodyComponentBaseAnimatingOverlay"
-        | "CBodyComponentBaseModelEntity"
-        | "CBodyComponent"
-        | "CBodyComponentSkeletonInstance"
-        | "CBodyComponentPoint"
-        | "CLightComponent"
-        | "CRenderComponent"
-        | "C_BodyComponentBaseAnimating"
-        | "C_BodyComponentBaseAnimatingOverlay"
-        | "CPhysicsComponent" => FieldMetadata {
-            decoder: Decoder::Bool,
-            special: Some(FieldSpecialDescriptor::Pointer),
-        },
-
-        // String types
-        "CUtlSymbolLarge" | "CUtlString" | "CGlobalSymbol" => FieldMetadata {
-            decoder: Decoder::String,
-            special: None,
-        },
-
-        "char" => FieldMetadata {
-            decoder: match profile.bare_char {
-                BareCharEncoding::NullTerminatedString => Decoder::String,
-                BareCharEncoding::UnsignedVarint => Decoder::U64,
-            },
-            special: None,
-        },
-
-        // Length-prefixed byte blob.
-        "CUtlBinaryBlock" => FieldMetadata {
-            decoder: Decoder::BinaryBlock,
-            special: None,
-        },
-
-        // Wide float vectors (more than 4 components).
-        "Quaternion" | "CTransform" => {
-            let count = if trimmed == "CTransform" { 6 } else { 4 };
-            let inner = build_f32_decoder(
-                var_name,
-                bit_count,
-                low_value,
-                high_value,
-                encode_flags,
-                var_encoder,
-            );
-            FieldMetadata {
-                decoder: Decoder::FloatVecN {
-                    count,
-                    inner: Box::new(inner),
-                },
-                special: None,
-            }
+        match self.var_encoder {
+            Some("coord") => return Decoder::F32Coord,
+            Some("normal") => return Decoder::F32Normal,
+            _ => {}
         }
-
-        // Angle conventions are selected by the game adapter's profile.
-        "QAngle" => {
-            let bit_count = bit_count.unwrap_or(0) as usize;
-            let decoder = match var_encoder {
-                Some("qangle_pitch_yaw") if profile.pitch_yaw_qangles => {
-                    Decoder::QAnglePitchYaw { bit_count }
-                }
-                Some("qangle_precise") => match profile.precise_qangle {
-                    PreciseQAngleMode::Centered => Decoder::QAnglePrecise,
-                    PreciseQAngleMode::Raw => Decoder::QAnglePreciseRaw,
-                },
-                _ if bit_count != 0 => Decoder::QAngleBitCount { bit_count },
-                _ => Decoder::QAngleCoord,
-            };
-            FieldMetadata {
-                decoder,
-                special: None,
-            }
+        let bits = self.bit_count.unwrap_or(0);
+        if bits == 0 || bits == 32 {
+            return Decoder::F32NoScale;
         }
-
-        // Vector types
-        "Vector" | "VectorWS" => {
-            if var_encoder == Some("normal") {
-                FieldMetadata {
-                    decoder: Decoder::Vector3Normal,
-                    special: None,
-                }
-            } else {
-                let inner = build_f32_decoder(
-                    var_name,
-                    bit_count,
-                    low_value,
-                    high_value,
-                    encode_flags,
-                    var_encoder,
-                );
-                FieldMetadata {
-                    decoder: Decoder::Vector3(Box::new(inner)),
-                    special: None,
-                }
-            }
-        }
-
-        "Vector2D" => {
-            let inner = build_f32_decoder(
-                var_name,
-                bit_count,
-                low_value,
-                high_value,
-                encode_flags,
-                var_encoder,
-            );
-            FieldMetadata {
-                decoder: Decoder::Vector2(Box::new(inner)),
-                special: None,
-            }
-        }
-
-        "Vector4D" => {
-            let inner = build_f32_decoder(
-                var_name,
-                bit_count,
-                low_value,
-                high_value,
-                encode_flags,
-                var_encoder,
-            );
-            FieldMetadata {
-                decoder: Decoder::Vector4(Box::new(inner)),
-                special: None,
-            }
-        }
-
-        // Game-defined dynamic serializer arrays.
-        _ if profile.dynamic_serializer_types.contains(&trimmed) => FieldMetadata {
-            decoder: Decoder::U64,
-            special: Some(FieldSpecialDescriptor::DynamicSerializerArray),
-        },
-
-        // Default: unsigned integer
-        _ => {
-            let decoder = if var_encoder == Some("fixed64") {
-                Decoder::U64Fixed64
-            } else {
-                Decoder::U64
-            };
-            FieldMetadata {
-                decoder,
-                special: None,
-            }
+        match QuantizedFloat::new(
+            bits,
+            self.encode_flags.unwrap_or(0),
+            self.low_value.unwrap_or(0.0),
+            self.high_value.unwrap_or(0.0),
+        ) {
+            Ok(qf) => Decoder::F32Quantized(qf),
+            Err(_) => Decoder::F32NoScale,
         }
     }
 }

@@ -368,13 +368,12 @@ impl<'a> DemoParser<'a> {
         &self,
         adapter: &mut A,
         default_tick_interval: f32,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end(adapter, default_tick_interval, |state| {
             on_tick(state);
             Ok(())
@@ -390,13 +389,12 @@ impl<'a> DemoParser<'a> {
         &self,
         adapter: &mut A,
         default_tick_interval: f32,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState) -> std::result::Result<(), A::Error>,
     {
-        let mut on_tick = on_tick;
         self.run_to_end_impl(adapter, default_tick_interval, None, |state, _| {
             on_tick(state)
         })
@@ -407,13 +405,12 @@ impl<'a> DemoParser<'a> {
         &self,
         adapter: &mut A,
         default_tick_interval: f32,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState, &mut A),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_with_adapter(adapter, default_tick_interval, |state, adapter| {
             on_tick(state, adapter);
             Ok(())
@@ -443,13 +440,12 @@ impl<'a> DemoParser<'a> {
         adapter: &mut A,
         default_tick_interval: f32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_filtered(adapter, default_tick_interval, class_filter, |state| {
             on_tick(state);
             Ok(())
@@ -462,13 +458,12 @@ impl<'a> DemoParser<'a> {
         adapter: &mut A,
         default_tick_interval: f32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState) -> std::result::Result<(), A::Error>,
     {
-        let mut on_tick = on_tick;
         self.run_to_end_impl(
             adapter,
             default_tick_interval,
@@ -483,13 +478,12 @@ impl<'a> DemoParser<'a> {
         adapter: &mut A,
         default_tick_interval: f32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState, &mut A),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_filtered_with_adapter(
             adapter,
             default_tick_interval,
@@ -555,13 +549,12 @@ impl<'a> DemoParser<'a> {
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState),
     {
-        let mut on_tick = on_tick;
         self.try_decode_segment(
             adapter,
             default_tick_interval,
@@ -583,13 +576,12 @@ impl<'a> DemoParser<'a> {
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState) -> std::result::Result<(), A::Error>,
     {
-        let mut on_tick = on_tick;
         self.try_decode_segment_with_adapter(
             adapter,
             default_tick_interval,
@@ -608,13 +600,12 @@ impl<'a> DemoParser<'a> {
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         A: DemoAdapter,
         F: FnMut(&ParserState, &mut A),
     {
-        let mut on_tick = on_tick;
         self.try_decode_segment_with_adapter(
             adapter,
             default_tick_interval,
@@ -810,7 +801,7 @@ mod tests {
     use crate::entity::{Entity, EntityChangeKind};
 
     #[derive(Default)]
-    struct Adapter;
+    pub(super) struct Adapter;
 
     impl DemoAdapter for Adapter {
         type Error = Error;
@@ -823,14 +814,11 @@ mod tests {
         ) -> Result<()> {
             match frame.header().cmd {
                 command::SEND_TABLES => context.install_serializers(
-                    FlattenedSerializer {
-                        serializers: vec![FlattenedSerializerDefinition {
-                            serializer_name_sym: Some(0),
-                            fields_index: vec![],
-                        }],
-                        symbols: vec!["CTest".into()],
-                        fields: vec![],
-                    },
+                    FlattenedSerializer::new(
+                        vec![FlattenedSerializerDefinition::new(Some(0), vec![])],
+                        vec!["CTest".into()],
+                        vec![],
+                    ),
                     DecodeProfile::new(
                         BareCharEncoding::NullTerminatedString,
                         PreciseQAngleMode::Centered,
@@ -879,19 +867,34 @@ mod tests {
         }
     }
 
-    fn push_command(bytes: &mut Vec<u8>, command: u8, tick: u8) {
-        bytes.extend_from_slice(&[command, tick, 0]);
+    pub(super) fn push(bytes: &mut Vec<u8>, kind: i32, tick: u8, data: &[u8]) {
+        assert!((0..128).contains(&kind) && tick < 128 && data.len() < 128);
+        bytes.extend_from_slice(&[kind as u8, tick, data.len() as u8]);
+        bytes.extend_from_slice(data);
+    }
+
+    fn header() -> Vec<u8> {
+        let mut bytes = Vec::from(MAGIC);
+        bytes.resize(HEADER_SIZE, 0);
+        bytes
+    }
+
+    pub(super) fn signon(packet: Option<&[u8]>) -> Vec<u8> {
+        let mut bytes = header();
+        push(&mut bytes, command::SEND_TABLES, 0, &[]);
+        push(&mut bytes, command::CLASS_INFO, 0, &[]);
+        if let Some(data) = packet {
+            push(&mut bytes, command::SIGNON_PACKET, 0, data);
+        }
+        push(&mut bytes, command::SYNC_TICK, 0, &[]);
+        bytes
     }
 
     fn fixture() -> Vec<u8> {
-        let mut bytes = Vec::from(MAGIC);
-        bytes.resize(HEADER_SIZE, 0);
-        push_command(&mut bytes, command::SEND_TABLES as u8, 0);
-        push_command(&mut bytes, command::CLASS_INFO as u8, 0);
-        push_command(&mut bytes, command::SYNC_TICK as u8, 0);
-        push_command(&mut bytes, command::PACKET as u8, 1);
-        push_command(&mut bytes, command::PACKET as u8, 2);
-        push_command(&mut bytes, command::STOP as u8, 3);
+        let mut bytes = signon(None);
+        push(&mut bytes, command::PACKET, 1, &[]);
+        push(&mut bytes, command::PACKET, 2, &[]);
+        push(&mut bytes, command::STOP, 3, &[]);
         bytes
     }
 
@@ -1013,9 +1016,8 @@ mod tests {
 
     #[test]
     fn rejects_missing_initialization_messages() {
-        let mut bytes = Vec::from(MAGIC);
-        bytes.resize(HEADER_SIZE, 0);
-        push_command(&mut bytes, command::SYNC_TICK as u8, 0);
+        let mut bytes = header();
+        push(&mut bytes, command::SYNC_TICK, 0, &[]);
         assert!(
             DemoParser::new(&bytes)
                 .expect("valid framing")

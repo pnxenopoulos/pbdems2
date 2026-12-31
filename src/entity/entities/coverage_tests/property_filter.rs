@@ -2,41 +2,16 @@ use super::*;
 use crate::PropertyFilter;
 
 fn two_fields() -> SerializerContainer {
-    SerializerContainer::parse(
-        FlattenedSerializer::new(
-            vec![FlattenedSerializerDefinition::new(Some(0), vec![0, 1])],
-            vec![
-                "CTest".into(),
-                "uint32".into(),
-                "m_first".into(),
-                "m_second".into(),
-            ],
-            vec![
-                FlattenedField::new(Some(1), Some(2)),
-                FlattenedField::new(Some(1), Some(3)),
-            ],
-        ),
-        PROFILE,
-    )
-    .unwrap()
+    SerializerContainer::parse(crate::test_utils::two_field_schema(), PROFILE).unwrap()
 }
 
 fn scalar_packet() -> Vec<u8> {
-    let mut bits = packet_writer(0, CMD_CREATE_DELETE);
-    bits.push_bits(0, 1);
-    bits.push_bits(7, NUM_SERIAL_NUM_BITS as usize);
-    bits.push_uvarint32(0);
-    emit_op(&mut bits, 0);
-    emit_op(&mut bits, 0);
-    emit_op(&mut bits, FINISH);
-    bits.push_uvarint32(300);
-    bits.push_uvarint32(42);
-    bits.finish()
+    crate::test_utils::scalar_packet(true, 300, Some(42))
 }
 
-fn projected_scalars() -> EntityContainer {
+fn projected_scalars<const N: usize>(requests: [(&str, [&str; 1]); N]) -> EntityContainer {
     let schemas = two_fields();
-    let filter = PropertyFilter::new(&schemas, [("CTest", ["m_second"])]);
+    let filter = PropertyFilter::new(&schemas, requests);
     let mut entities = EntityContainer::with_properties(filter);
     apply_packet(
         &mut entities,
@@ -157,7 +132,7 @@ fn an_overflowing_length_cannot_wrap_to_a_valid_frame() {
 #[test]
 fn skipping_a_scalar_keeps_the_next_value_aligned() {
     assert_eq!(
-        projected_scalars()
+        projected_scalars([("CTest", ["m_second"])])
             .get(0)
             .unwrap()
             .get_u32(Some(field_key(1))),
@@ -168,7 +143,7 @@ fn skipping_a_scalar_keeps_the_next_value_aligned() {
 #[test]
 fn unselected_scalar_values_are_not_stored() {
     assert!(
-        projected_scalars()
+        projected_scalars([("CTest", ["m_second"])])
             .get(0)
             .unwrap()
             .field_value(Some(field_key(0)))
@@ -178,49 +153,19 @@ fn unselected_scalar_values_are_not_stored() {
 
 #[test]
 fn unlisted_classes_keep_all_values() {
-    let schemas = two_fields();
-    let mut entities =
-        EntityContainer::with_properties(PropertyFilter::new(&schemas, [("Other", ["m_first"])]));
-    apply_packet(
-        &mut entities,
-        &scalar_packet(),
-        &classes(),
-        &schemas,
-        &StringTableContainer::new(),
-    )
-    .unwrap();
+    let entities = projected_scalars([("Other", ["m_first"])]);
     assert_eq!(entities.get(0).unwrap().fields.len(), 2);
 }
 
 #[test]
 fn missing_optional_paths_do_not_select_other_values() {
-    let schemas = two_fields();
-    let mut entities =
-        EntityContainer::with_properties(PropertyFilter::new(&schemas, [("CTest", ["missing"])]));
-    apply_packet(
-        &mut entities,
-        &scalar_packet(),
-        &classes(),
-        &schemas,
-        &StringTableContainer::new(),
-    )
-    .unwrap();
+    let entities = projected_scalars([("CTest", ["missing"])]);
     assert!(entities.get(0).unwrap().fields.is_empty());
 }
 
 #[test]
 fn repeated_class_requests_are_combined() {
-    let schemas = two_fields();
-    let filter = PropertyFilter::new(&schemas, [("CTest", ["m_first"]), ("CTest", ["m_second"])]);
-    let mut entities = EntityContainer::with_properties(filter);
-    apply_packet(
-        &mut entities,
-        &scalar_packet(),
-        &classes(),
-        &schemas,
-        &StringTableContainer::new(),
-    )
-    .unwrap();
+    let entities = projected_scalars([("CTest", ["m_first"]), ("CTest", ["m_second"])]);
     assert_eq!(entities.get(0).unwrap().fields.len(), 2);
 }
 
@@ -415,22 +360,6 @@ fn truncated_unselected_values_still_fail() {
     );
 }
 
-fn array_schema() -> SerializerContainer {
-    SerializerContainer::parse(
-        FlattenedSerializer::new(
-            vec![FlattenedSerializerDefinition::new(Some(0), vec![0])],
-            vec![
-                "CTest".into(),
-                "CNetworkUtlVectorBase< uint32 >".into(),
-                "m_values".into(),
-            ],
-            vec![FlattenedField::new(Some(1), Some(2))],
-        ),
-        PROFILE,
-    )
-    .unwrap()
-}
-
 fn array_value(index: u32, value: u32) -> Vec<u8> {
     let mut bits = BitWriter::default();
     emit_op(&mut bits, 8);
@@ -531,28 +460,7 @@ fn unrequested_array_lengths_still_remove_selected_children() {
 
 #[test]
 fn unrequested_pointer_presence_still_removes_selected_children() {
-    let schemas = SerializerContainer::parse(
-        FlattenedSerializer::new(
-            vec![
-                FlattenedSerializerDefinition::new(Some(1), vec![1]),
-                FlattenedSerializerDefinition::new(Some(0), vec![0]),
-            ],
-            vec![
-                "CTest".into(),
-                "CChild".into(),
-                "CChild*".into(),
-                "m_child".into(),
-                "uint32".into(),
-                "m_value".into(),
-            ],
-            vec![
-                FlattenedField::new(Some(2), Some(3)).with_serializer_name_sym(Some(1)),
-                FlattenedField::new(Some(4), Some(5)),
-            ],
-        ),
-        PROFILE,
-    )
-    .unwrap();
+    let schemas = pointer_schema(vec![0]);
     let filter = PropertyFilter::new(&schemas, [("CTest", ["m_child.m_value"])]);
     let mut entity = Entity::new(0, 0, "CTest".into());
     entity.fields.insert(

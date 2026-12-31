@@ -8,8 +8,10 @@ use crate::io::BitReader;
 use crate::limits::DecodeLimits;
 
 use super::class_info::ClassInfo;
-use super::field_decoder::FieldDecodeContext;
-use super::field_path::{self, FieldPath};
+use super::field_decoder::{Decoder, FieldDecodeContext};
+#[cfg(test)]
+use super::field_path;
+use super::field_path::FieldPath;
 use super::field_value::FieldValue;
 use super::properties::{ClassProperties, PropertyFilter};
 use super::serializer_bindings::SerializerBindings;
@@ -126,6 +128,34 @@ pub(super) fn resolve_field_path<'a>(
         }
     }
     Ok(field)
+}
+
+// Siblings of a dynamic array share one element decoder, even when
+// indices are sparse. Limit the run to the caller's decoded prefix.
+// Keep the sibling scan and bulk skip out of the per-field loop.
+#[inline(never)]
+fn skip_array_run(
+    br: &mut BitReader,
+    serializer: &Serializer,
+    properties: &ClassProperties,
+    paths: &[FieldPath],
+) -> Result<usize> {
+    let first = &paths[0];
+    let sibling =
+        |p: &FieldPath| p.last == first.last && p.data[..p.last] == first.data[..first.last];
+    if !paths.get(1).is_some_and(sibling) {
+        return Ok(0);
+    }
+    let mut parent = *first;
+    parent.data[parent.last] = 0;
+    parent.last -= 1;
+    if !properties.skips_children(&parent)
+        || !resolve_field_path(serializer, &parent)?.is_dynamic_array()
+    {
+        return Ok(0);
+    }
+    let count = 2 + paths[2..].iter().take_while(|p| sibling(p)).count();
+    Ok(br.skip_varints(count))
 }
 
 // Each entity in a packet carries a 2-bit delta command. Rather than four
@@ -351,18 +381,38 @@ impl Entity {
         if PROJECTED && properties.is_none() {
             return self.apply_update::<false>(br, serializer, ctx, fp_buf, None);
         }
-        let limits = ctx.limits();
         let start = br.position();
-        field_path::read_field_paths_with_limits(br, fp_buf, &limits)?;
+        ctx.read_entity_paths(br, fp_buf)?;
         let prefix = if PROJECTED && length.is_some() {
             properties.map_or(fp_buf.len(), |p| p.value_prefix(fp_buf))
         } else {
             fp_buf.len()
         };
-        for (fp_idx, path) in fp_buf[..prefix].iter().enumerate() {
-            let field = resolve_field_path(serializer, path)?;
-            let key = path.pack_decoded();
-            if PROJECTED && properties.is_some_and(|selected| !selected.retains(key, field)) {
+        let mut paths = fp_buf[..prefix].iter().enumerate();
+        while let Some((fp_idx, path)) = paths.next() {
+            // A root field needs neither a hierarchy walk nor a composite key.
+            let (field, key) = if path.last == 0
+                && let Some(field) = serializer.fields.get(path.get(0))
+            {
+                (field.as_ref(), path.get(0) as u64)
+            } else {
+                (resolve_field_path(serializer, path)?, path.pack_decoded())
+            };
+            if PROJECTED
+                && let Some(selected) = properties
+                && !selected.retains(key, field)
+            {
+                if path.last > 0 && matches!(field.metadata.decoder, Decoder::U64 | Decoder::I64) {
+                    let skipped =
+                        skip_array_run(br, serializer, selected, &fp_buf[fp_idx..prefix])?;
+                    if skipped > 0 {
+                        // The iterator already yielded the first element of this run.
+                        if skipped > 1 {
+                            paths.nth(skipped - 2);
+                        }
+                        continue;
+                    }
+                }
                 field.metadata.decoder.skip(ctx, br).map_err(|error| Error::Parse {
                     context: format!("skipped field #{fp_idx} key={key:#x} (type: {}, decoder: {:?}, pos: {}, remaining: {}): {error}", field.var_type, field.metadata.decoder, br.position(), br.bits_remaining()),
                 })?;
@@ -447,8 +497,7 @@ impl Entity {
         ctx: &mut FieldDecodeContext,
         fp_buf: &mut Vec<FieldPath>,
     ) -> Result<()> {
-        let limits = ctx.limits();
-        field_path::read_field_paths_with_limits(br, fp_buf, &limits)?;
+        ctx.read_entity_paths(br, fp_buf)?;
 
         for fp_idx in 0..fp_buf.len() {
             let field = resolve_field_path(serializer, &fp_buf[fp_idx])?;
@@ -497,33 +546,17 @@ impl Entity {
 
     /// Read a field as `i64`, returning `0` when absent or non-integer.
     pub fn get_i64(&self, key: Option<u64>) -> i64 {
-        key.and_then(|k| self.fields.get(&k))
-            .and_then(|v| match v {
-                FieldValue::U32(n) => Some(*n as i64),
-                FieldValue::U64(n) => Some(*n as i64),
-                FieldValue::I32(n) => Some(*n as i64),
-                FieldValue::I64(n) => Some(*n),
-                _ => None,
-            })
-            .unwrap_or(0)
+        self.get_u64(key).unwrap_or_default() as i64
     }
 
     /// Read a field as `u32`, returning `0` when absent or non-integer.
     pub fn get_u32(&self, key: Option<u64>) -> u32 {
-        key.and_then(|k| self.fields.get(&k))
-            .and_then(|v| match v {
-                FieldValue::U32(n) => Some(*n),
-                FieldValue::U64(n) => Some(*n as u32),
-                FieldValue::I32(n) => Some(*n as u32),
-                FieldValue::I64(n) => Some(*n as u32),
-                _ => None,
-            })
-            .unwrap_or(0)
+        self.get_u64(key).unwrap_or_default() as u32
     }
 
     /// Read a field as `f32`, returning `0.0` when absent or non-float.
     pub fn get_f32(&self, key: Option<u64>) -> f32 {
-        key.and_then(|k| self.fields.get(&k))
+        self.field_value(key)
             .and_then(|v| match v {
                 FieldValue::F32(f) => Some(*f),
                 _ => None,
@@ -533,7 +566,7 @@ impl Entity {
 
     /// Read a field as `bool`, returning `false` when absent or non-bool.
     pub fn get_bool(&self, key: Option<u64>) -> bool {
-        key.and_then(|k| self.fields.get(&k))
+        self.field_value(key)
             .and_then(|v| match v {
                 FieldValue::Bool(b) => Some(*b),
                 _ => None,
@@ -543,7 +576,7 @@ impl Entity {
 
     /// Read a field as a `QAngle`, returning `[0.0; 3]` when absent or non-angle.
     pub fn get_qangle(&self, key: Option<u64>) -> [f32; 3] {
-        key.and_then(|k| self.fields.get(&k))
+        self.field_value(key)
             .and_then(|v| match v {
                 FieldValue::QAngle(a) => Some(*a),
                 _ => None,
@@ -554,7 +587,7 @@ impl Entity {
     /// Read a field as a 3-component vector, returning `[0.0; 3]` when absent
     /// or not represented by a compatible vector variant.
     pub fn get_vector3(&self, key: Option<u64>) -> [f32; 3] {
-        key.and_then(|k| self.fields.get(&k))
+        self.field_value(key)
             .and_then(|v| match v {
                 FieldValue::Vector3(v) => Some(*v),
                 FieldValue::FloatVector(v) if v.len() >= 3 => Some([v[0], v[1], v[2]]),
@@ -604,19 +637,13 @@ impl Entity {
     /// to its entity; that helper owns the index mask so callers never decode it
     /// by hand.
     pub fn get_handle(&self, key: Option<u64>) -> Option<u32> {
-        key.and_then(|k| self.fields.get(&k)).and_then(|v| match v {
-            FieldValue::U32(n) => Some(*n),
-            FieldValue::U64(n) => Some(*n as u32),
-            FieldValue::I32(n) => Some(*n as u32),
-            FieldValue::I64(n) => Some(*n as u32),
-            _ => None,
-        })
+        self.get_u64(key).map(|value| value as u32)
     }
 
     /// Read a `u64`-ish field regardless of the concrete integer variant, or
     /// `None` when the field is absent or not an integer.
     pub fn get_u64(&self, key: Option<u64>) -> Option<u64> {
-        key.and_then(|k| self.fields.get(&k)).and_then(|v| match v {
+        self.field_value(key).and_then(|v| match v {
             FieldValue::U64(n) => Some(*n),
             FieldValue::U32(n) => Some(*n as u64),
             FieldValue::I64(n) => Some(*n as u64),
@@ -1456,6 +1483,9 @@ impl EntityContainer {
         self.occupied_count == 0
     }
 }
+
+#[cfg(test)]
+mod projected_decode_tests;
 
 #[cfg(test)]
 mod coverage_tests;

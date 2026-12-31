@@ -107,6 +107,45 @@ impl BitWriter {
     }
 }
 
+pub(crate) fn two_field_schema() -> crate::entity::FlattenedSerializer {
+    use crate::entity::{FlattenedField, FlattenedSerializer, FlattenedSerializerDefinition};
+    FlattenedSerializer::new(
+        vec![FlattenedSerializerDefinition::new(Some(0), vec![0, 1])],
+        vec![
+            "CTest".into(),
+            "uint32".into(),
+            "m_first".into(),
+            "m_second".into(),
+        ],
+        vec![
+            FlattenedField::new(Some(1), Some(2)),
+            FlattenedField::new(Some(1), Some(3)),
+        ],
+    )
+}
+
+pub(crate) fn scalar_packet(create: bool, first: u32, second: Option<u32>) -> Vec<u8> {
+    use crate::entity::field_path::test_support::{FINISH, PLUS_ONE, emit_op};
+    let mut bits = BitWriter::default();
+    bits.push_ubitvar(0);
+    bits.push_bits(if create { 2 } else { 0 }, 2);
+    if create {
+        bits.push_bits(0, 1);
+        bits.push_bits(7, 17);
+        bits.push_uvarint32(0);
+    }
+    emit_op(&mut bits, PLUS_ONE);
+    if second.is_some() {
+        emit_op(&mut bits, PLUS_ONE);
+    }
+    emit_op(&mut bits, FINISH);
+    bits.push_uvarint32(first);
+    if let Some(value) = second {
+        bits.push_uvarint32(value);
+    }
+    bits.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::io::BitReader;

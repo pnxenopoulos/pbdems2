@@ -153,23 +153,12 @@ pub fn read_cmd_body_with_limits(
     output.clear();
 
     if header.compressed {
-        let decompressed_len = snap::raw::decompress_len(body)
-            .map_err(|error| Error::Decompress(error.to_string()))?;
-        limits.ensure(
+        limits.decompress_into(
+            body,
+            output,
             "decompressed command body",
-            decompressed_len,
             limits.max_decompressed_command_bytes(),
         )?;
-        output
-            .try_reserve(decompressed_len)
-            .map_err(|_| Error::Allocation {
-                resource: "decompressed command body",
-                requested: decompressed_len,
-            })?;
-        output.resize(decompressed_len, 0);
-        snap::raw::Decoder::new()
-            .decompress(body, output)
-            .map_err(|error| Error::Decompress(error.to_string()))?;
     } else {
         output
             .try_reserve(body.len())
@@ -232,6 +221,28 @@ mod tests {
             Err(Error::InvalidMagic { .. })
         ));
         assert!(verify_header(&MAGIC, 16).is_err());
+    }
+
+    #[test]
+    fn compressed_command_limits_clear_stale_output_and_allow_exact_sizes() {
+        let data = snap::raw::Encoder::new().compress_vec(b"test").unwrap();
+        let header = CmdHeader::new(7, 42, true, data.len() as u32);
+        let mut output = vec![1; 16];
+        let limits = DecodeLimits::default().with_max_decompressed_command_bytes(3);
+        assert!(matches!(
+            read_cmd_body_with_limits(&mut ByteReader::new(&data), &header, &mut output, &limits),
+            Err(Error::LimitExceeded {
+                resource: "decompressed command body",
+                limit: 3,
+                actual: 4,
+            })
+        ));
+        assert!(output.is_empty());
+
+        let limits = limits.with_max_decompressed_command_bytes(4);
+        read_cmd_body_with_limits(&mut ByteReader::new(&data), &header, &mut output, &limits)
+            .unwrap();
+        assert_eq!(output, b"test");
     }
 
     #[test]

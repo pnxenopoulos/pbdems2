@@ -965,12 +965,28 @@ fn full_handles_reject_stale_serials_and_invalid_sentinels() {
         assert!(entities.get_by_handle(handle).is_none());
     }
 }
-#[test]
-fn pointer_clear_removes_child_value() {
+
+fn array_schema() -> SerializerContainer {
+    SerializerContainer::parse(
+        FlattenedSerializer::new(
+            vec![FlattenedSerializerDefinition::new(Some(0), vec![0])],
+            vec![
+                "CTest".into(),
+                "CNetworkUtlVectorBase< uint32 >".into(),
+                "m_values".into(),
+            ],
+            vec![FlattenedField::new(Some(1), Some(2))],
+        ),
+        PROFILE,
+    )
+    .unwrap()
+}
+
+fn pointer_schema(root_fields: Vec<i32>) -> SerializerContainer {
     let definitions = FlattenedSerializer::new(
         vec![
             FlattenedSerializerDefinition::new(Some(1), vec![1]),
-            FlattenedSerializerDefinition::new(Some(0), vec![0, 1]),
+            FlattenedSerializerDefinition::new(Some(0), root_fields),
         ],
         vec![
             "CTest".into(),
@@ -985,7 +1001,12 @@ fn pointer_clear_removes_child_value() {
             FlattenedField::new(Some(4), Some(5)),
         ],
     );
-    let serializers = SerializerContainer::parse(definitions, PROFILE).unwrap();
+    SerializerContainer::parse(definitions, PROFILE).unwrap()
+}
+
+#[test]
+fn pointer_clear_removes_child_value() {
+    let serializers = pointer_schema(vec![0, 1]);
     let serializer = serializers.get("CTest").unwrap();
     let mut entity = Entity::new(0, 0, "CTest".into());
     let child = serializer.resolve_field_key("m_child.m_value").unwrap();
@@ -1026,19 +1047,7 @@ fn pointer_clear_removes_child_value() {
 
 #[test]
 fn dynamic_array_shrink_then_grow_does_not_restore_old_child() {
-    let serializers = SerializerContainer::parse(
-        FlattenedSerializer::new(
-            vec![FlattenedSerializerDefinition::new(Some(0), vec![0])],
-            vec![
-                "CTest".into(),
-                "CNetworkUtlVectorBase< uint32 >".into(),
-                "m_values".into(),
-            ],
-            vec![FlattenedField::new(Some(1), Some(2))],
-        ),
-        PROFILE,
-    )
-    .unwrap();
+    let serializers = array_schema();
     let serializer = serializers.get("CTest").unwrap();
     let mut entity = Entity::new(0, 0, "CTest".into());
     let child = serializer.resolve_field_key("m_values.1").unwrap();
@@ -1066,19 +1075,7 @@ fn dynamic_array_shrink_then_grow_does_not_restore_old_child() {
 }
 #[test]
 fn array_index_256_must_not_alias_zero() {
-    let serializers = SerializerContainer::parse(
-        FlattenedSerializer::new(
-            vec![FlattenedSerializerDefinition::new(Some(0), vec![0])],
-            vec![
-                "CTest".into(),
-                "CNetworkUtlVectorBase< uint32 >".into(),
-                "m_values".into(),
-            ],
-            vec![FlattenedField::new(Some(1), Some(2))],
-        ),
-        PROFILE,
-    )
-    .unwrap();
+    let serializers = array_schema();
     let serializer = serializers.get("CTest").unwrap();
     assert_ne!(
         serializer.resolve_field_key("m_values.0"),
@@ -1262,19 +1259,7 @@ fn cached_simulation_time_uses_the_current_tick_interval() {
 
 #[test]
 fn wide_array_values_survive_independently_and_shrink_removes_only_discarded_elements() {
-    let schemas = SerializerContainer::parse(
-        FlattenedSerializer::new(
-            vec![FlattenedSerializerDefinition::new(Some(0), vec![0])],
-            vec![
-                "CTest".into(),
-                "CNetworkUtlVectorBase< uint32 >".into(),
-                "m_values".into(),
-            ],
-            vec![FlattenedField::new(Some(1), Some(2))],
-        ),
-        PROFILE,
-    )
-    .unwrap();
+    let schemas = array_schema();
     let serializer = schemas.get("CTest").unwrap();
     let mut entity = Entity::new(0, 0, "CTest".into());
     let mut bits = BitWriter::default();

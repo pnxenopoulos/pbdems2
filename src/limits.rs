@@ -226,6 +226,28 @@ impl DecodeLimits {
         }
         Ok(())
     }
+
+    pub(crate) fn decompress_into(
+        &self,
+        input: &[u8],
+        output: &mut Vec<u8>,
+        resource: &'static str,
+        limit: usize,
+    ) -> Result<()> {
+        let len = snap::raw::decompress_len(input)
+            .map_err(|error| Error::Decompress(error.to_string()))?;
+        self.ensure(resource, len, limit)?;
+        output.clear();
+        output.try_reserve(len).map_err(|_| Error::Allocation {
+            resource,
+            requested: len,
+        })?;
+        output.resize(len, 0);
+        snap::raw::Decoder::new()
+            .decompress(input, output)
+            .map_err(|error| Error::Decompress(error.to_string()))?;
+        Ok(())
+    }
 }
 
 impl Default for DecodeLimits {
