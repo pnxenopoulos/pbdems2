@@ -314,11 +314,10 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
     }
 
     /// Decode every post-signon command with an infallible state callback.
-    pub fn run_to_end<F>(self, on_tick: F) -> std::result::Result<ParserState, A::Error>
+    pub fn run_to_end<F>(self, mut on_tick: F) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end(|state| {
             on_tick(state);
             Ok(())
@@ -326,23 +325,21 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
     }
 
     /// Decode every post-signon command with a fallible state callback.
-    pub fn try_run_to_end<F>(self, on_tick: F) -> std::result::Result<ParserState, A::Error>
+    pub fn try_run_to_end<F>(self, mut on_tick: F) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState) -> std::result::Result<(), A::Error>,
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_with_adapter(|state, _| on_tick(state))
     }
 
     /// Decode every command and expose mutable adapter state at each tick.
     pub fn run_to_end_with_adapter<F>(
         self,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState, &mut A),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_with_adapter(|state, adapter| {
             on_tick(state, adapter);
             Ok(())
@@ -351,35 +348,25 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
 
     /// Fallible full playback with mutable adapter access at each tick.
     pub fn try_run_to_end_with_adapter<F>(
-        mut self,
+        self,
         on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState, &mut A) -> std::result::Result<(), A::Error>,
     {
-        if let Some(start) = self.prepared.index.stream_start() {
-            self.parser.replay(
-                &mut self.adapter,
-                &mut self.state,
-                start,
-                None,
-                None,
-                on_tick,
-            )?;
-        }
-        Ok(self.state)
+        self.replay(None, None, None, on_tick)
+            .map(|(state, _)| state)
     }
 
     /// Decode every command while materializing only filtered entity classes.
     pub fn run_to_end_filtered<F>(
         self,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_filtered(class_filter, |state| {
             on_tick(state);
             Ok(())
@@ -390,12 +377,11 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
     pub fn try_run_to_end_filtered<F>(
         self,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState) -> std::result::Result<(), A::Error>,
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_filtered_with_adapter(class_filter, |state, _| on_tick(state))
     }
 
@@ -403,12 +389,11 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
     pub fn run_to_end_filtered_with_adapter<F>(
         self,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState, &mut A),
     {
-        let mut on_tick = on_tick;
         self.try_run_to_end_filtered_with_adapter(class_filter, |state, adapter| {
             on_tick(state, adapter);
             Ok(())
@@ -417,45 +402,26 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
 
     /// Fallible filtered playback with mutable adapter access at each tick.
     pub fn try_run_to_end_filtered_with_adapter<F>(
-        mut self,
+        self,
         class_filter: &HashSet<&str>,
         on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState, &mut A) -> std::result::Result<(), A::Error>,
     {
-        if let Some(start) = self.prepared.index.stream_start() {
-            self.parser.replay(
-                &mut self.adapter,
-                &mut self.state,
-                start,
-                None,
-                Some(class_filter),
-                on_tick,
-            )?;
-        }
-        Ok(self.state)
+        self.replay(None, None, Some(class_filter), on_tick)
+            .map(|(state, _)| state)
     }
 
     /// Seek from the nearest full packet and replay through target_tick.
-    pub fn parse_to_tick(mut self, target_tick: i32) -> std::result::Result<ParserState, A::Error> {
+    pub fn parse_to_tick(self, target_tick: i32) -> std::result::Result<ParserState, A::Error> {
         let start = self
             .prepared
             .index
             .full_packet_at_or_before(target_tick)
-            .map(|position| position.offset())
-            .or(self.prepared.index.stream_start());
-        if let Some(start) = start {
-            self.parser.replay(
-                &mut self.adapter,
-                &mut self.state,
-                start,
-                Some(target_tick),
-                None,
-                |_, _| Ok(()),
-            )?;
-        }
-        Ok(self.state)
+            .map(|position| position.offset());
+        self.replay(start, Some(target_tick), None, |_, _| Ok(()))
+            .map(|(state, _)| state)
     }
 
     /// Decode one segment with an infallible state callback.
@@ -468,12 +434,11 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState),
     {
-        let mut on_tick = on_tick;
         self.try_decode_segment(start, end_tick, class_filter, |state| {
             on_tick(state);
             Ok(())
@@ -486,12 +451,11 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState) -> std::result::Result<(), A::Error>,
     {
-        let mut on_tick = on_tick;
         self.try_decode_segment_with_adapter(start, end_tick, class_filter, |state, _| {
             on_tick(state)
         })
@@ -503,12 +467,11 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
-        on_tick: F,
+        mut on_tick: F,
     ) -> std::result::Result<ParserState, A::Error>
     where
         F: FnMut(&ParserState, &mut A),
     {
-        let mut on_tick = on_tick;
         self.try_decode_segment_with_adapter(start, end_tick, class_filter, |state, adapter| {
             on_tick(state, adapter);
             Ok(())
@@ -532,10 +495,28 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
 
     /// Decode a segment and return its adapter, including any collected observations.
     pub fn try_decode_segment_parts<F>(
-        mut self,
+        self,
         start: Option<usize>,
         end_tick: i32,
         class_filter: &HashSet<&str>,
+        on_tick: F,
+    ) -> std::result::Result<(ParserState, A), A::Error>
+    where
+        F: FnMut(&ParserState, &mut A) -> std::result::Result<(), A::Error>,
+    {
+        self.replay(
+            start,
+            segment_replay_end_tick(end_tick),
+            Some(class_filter),
+            on_tick,
+        )
+    }
+
+    fn replay<F>(
+        mut self,
+        start: Option<usize>,
+        through_tick: Option<i32>,
+        class_filter: Option<&HashSet<&str>>,
         on_tick: F,
     ) -> std::result::Result<(ParserState, A), A::Error>
     where
@@ -546,8 +527,8 @@ impl<'demo, A: CheckpointAdapter> PlaybackSession<'demo, '_, A> {
                 &mut self.adapter,
                 &mut self.state,
                 start,
-                segment_replay_end_tick(end_tick),
-                Some(class_filter),
+                through_tick,
+                class_filter,
                 on_tick,
             )?;
         }
@@ -649,12 +630,9 @@ impl<'demo> DemoParser<'demo> {
 mod tests {
     use super::*;
     use crate::Result;
-    use crate::demo::{CommandFrame, HEADER_SIZE, MAGIC, command};
-    use crate::entity::{
-        BareCharEncoding, ClassEntry, DecodeProfile, FlattenedSerializer,
-        FlattenedSerializerDefinition, PreciseQAngleMode,
-    };
+    use crate::demo::{CommandFrame, command};
     use crate::playback::CommandContext;
+    use crate::playback::tests::{Adapter, push, signon};
 
     #[derive(Debug, Default)]
     struct StatefulAdapter {
@@ -669,27 +647,10 @@ mod tests {
         fn handle_command(
             &mut self,
             frame: &CommandFrame<'_>,
-            _body: &[u8],
+            body: &[u8],
             context: &mut CommandContext<'_, '_>,
         ) -> Result<()> {
             match frame.header().cmd {
-                command::SEND_TABLES => context.install_serializers(
-                    FlattenedSerializer {
-                        serializers: vec![FlattenedSerializerDefinition {
-                            serializer_name_sym: Some(0),
-                            fields_index: vec![],
-                        }],
-                        symbols: vec!["CTest".into()],
-                        fields: vec![],
-                    },
-                    DecodeProfile::new(
-                        BareCharEncoding::NullTerminatedString,
-                        PreciseQAngleMode::Centered,
-                    ),
-                ),
-                command::CLASS_INFO => {
-                    context.install_class_info([ClassEntry::new(0, "CTest", "CTest")])
-                }
                 command::SIGNON_PACKET => {
                     self.signon_marker = 7;
                     self.scratch.resize(1024, 0x5a);
@@ -700,7 +661,7 @@ mod tests {
                     self.scratch.push(frame.header().tick as u8);
                     Ok(())
                 }
-                _ => Ok(()),
+                _ => Adapter.handle_command(frame, body, context),
             }
         }
     }
@@ -721,45 +682,39 @@ mod tests {
         }
     }
 
-    fn push_command(bytes: &mut Vec<u8>, cmd: i32, tick: u8) {
-        bytes.extend_from_slice(&[cmd as u8, tick, 0]);
+    fn fixture_with_tail(ticks: &[u8]) -> (Vec<u8>, usize) {
+        let mut bytes = signon(Some(&[]));
+        push(&mut bytes, command::PACKET, 1, &[]);
+        push(&mut bytes, command::FULL_PACKET, 2, &[]);
+        let tail = bytes.len();
+        for &tick in ticks {
+            push(&mut bytes, command::PACKET, tick, &[]);
+        }
+        push(&mut bytes, command::STOP, 4, &[]);
+        (bytes, tail)
     }
 
     fn fixture() -> Vec<u8> {
-        let mut bytes = Vec::from(MAGIC);
-        bytes.resize(HEADER_SIZE, 0);
-        push_command(&mut bytes, command::SEND_TABLES, 0);
-        push_command(&mut bytes, command::CLASS_INFO, 0);
-        push_command(&mut bytes, command::SIGNON_PACKET, 0);
-        push_command(&mut bytes, command::SYNC_TICK, 0);
-        push_command(&mut bytes, command::PACKET, 1);
-        push_command(&mut bytes, command::FULL_PACKET, 2);
-        push_command(&mut bytes, command::PACKET, 3);
-        push_command(&mut bytes, command::STOP, 4);
-        bytes
+        fixture_with_tail(&[3]).0
     }
 
     #[test]
     fn indexed_inspection_applies_only_the_selected_command_frames() {
-        let data = fixture();
+        let (data, third) = fixture_with_tail(&[3]);
         let parser = DemoParser::new(&data).unwrap();
         let prepared = parser.prepare(StatefulAdapter::default(), 1.0).unwrap();
         let start = prepared.index().stream_start().unwrap();
         let adapter = prepared
             .session(parser)
             .unwrap()
-            .inspect_commands(&[start, start + 6])
+            .inspect_commands(&[start, third])
             .unwrap();
         assert_eq!(adapter.tick_messages, [1, 3]);
     }
 
     #[test]
     fn a_tick_regression_disables_tick_bounded_segments() {
-        let mut data = fixture();
-        data.splice(
-            data.len() - 3..data.len() - 3,
-            [command::PACKET as u8, 1, 0],
-        );
+        let (data, _) = fixture_with_tail(&[3, 1]);
         let prepared = DemoParser::new(&data)
             .unwrap()
             .prepare(StatefulAdapter::default(), 1.0)
@@ -768,12 +723,7 @@ mod tests {
     }
 
     fn repeated_tick_fixture() -> Vec<u8> {
-        let mut bytes = fixture();
-        bytes.splice(
-            HEADER_SIZE + 6 * 3..HEADER_SIZE + 6 * 3,
-            [command::PACKET as u8, 2, 0],
-        );
-        bytes
+        fixture_with_tail(&[2, 3]).0
     }
 
     fn checkpoint_at_second_tick(bytes: &[u8]) -> PlaybackCheckpoint<StatefulAdapter> {
@@ -841,7 +791,9 @@ mod tests {
                 .unwrap();
             ticks
         };
-        assert_eq!(replay(), replay());
+        let expected = [(3, vec![3]), (4, vec![])];
+        assert_eq!(replay(), expected);
+        assert_eq!(replay(), expected);
     }
 
     #[test]
@@ -912,32 +864,26 @@ mod tests {
     }
 
     fn segmented_fixture() -> Vec<u8> {
-        let mut bytes = Vec::from(MAGIC);
-        bytes.resize(HEADER_SIZE, 0);
-        push_command(&mut bytes, command::SEND_TABLES, 0);
-        push_command(&mut bytes, command::CLASS_INFO, 0);
-        push_command(&mut bytes, command::SIGNON_PACKET, 0);
-        push_command(&mut bytes, command::SYNC_TICK, 0);
+        let mut bytes = signon(Some(&[]));
         for tick in 1..=9 {
             let cmd = if tick % 2 == 0 {
                 command::FULL_PACKET
             } else {
                 command::PACKET
             };
-            push_command(&mut bytes, cmd, tick);
+            push(&mut bytes, cmd, tick, &[]);
         }
-        push_command(&mut bytes, command::STOP, 10);
+        push(&mut bytes, command::STOP, 10, &[]);
         bytes
     }
 
-    #[test]
-    fn verified_snapshots_assign_each_boundary_tick_to_one_worker() {
+    fn collect_ticks(continuous: bool) -> Vec<Vec<i32>> {
         let bytes = segmented_fixture();
         let parser = DemoParser::new(&bytes).unwrap();
         let prepared = parser
             .prepare(StatefulAdapter::default(), 1.0 / 64.0)
             .unwrap();
-        let parts = prepared
+        prepared
             .session(parser)
             .unwrap()
             .collect_entity_snapshots(
@@ -945,31 +891,21 @@ mod tests {
                 &HashSet::new(),
                 Vec::new,
                 |ticks, tick, _| ticks.push(tick),
-                |_| true,
+                |_| continuous,
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn verified_snapshots_assign_each_boundary_tick_to_one_worker() {
+        let parts = collect_ticks(true);
         assert_eq!(parts.len(), 3);
         assert_eq!(parts.concat(), (1..=10).collect::<Vec<_>>());
     }
 
     #[test]
     fn failed_collector_continuity_discards_all_speculative_rows() {
-        let bytes = segmented_fixture();
-        let parser = DemoParser::new(&bytes).unwrap();
-        let prepared = parser
-            .prepare(StatefulAdapter::default(), 1.0 / 64.0)
-            .unwrap();
-        let parts = prepared
-            .session(parser)
-            .unwrap()
-            .collect_entity_snapshots(
-                3,
-                &HashSet::new(),
-                Vec::new,
-                |ticks, tick, _| ticks.push(tick),
-                |_| false,
-            )
-            .unwrap();
+        let parts = collect_ticks(false);
         assert_eq!(parts, [(1..=10).collect::<Vec<_>>()]);
     }
 

@@ -161,6 +161,13 @@ impl PropertyFilter {
 }
 
 impl ClassProperties {
+    // Query compilation records all ancestors of each requested field.
+    // A missing parent outside a selected subtree rules out every element.
+    pub(super) fn skips_children(&self, parent: &FieldPath) -> bool {
+        let key = parent.pack_decoded();
+        self.query_roots.is_some() && !self.keys.contains(&key) && !self.in_subtree(key)
+    }
+
     /// The wire frame can skip the trailing values after the last possible match.
     /// Inspect the actual paths, including non-topological updates.
     pub(super) fn value_prefix(&self, paths: &[FieldPath]) -> usize {

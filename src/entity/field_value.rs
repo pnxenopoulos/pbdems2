@@ -143,56 +143,6 @@ macro_rules! impl_try_from_unsigned {
 impl_try_from_signed!(i8, i16, i32, i64);
 impl_try_from_unsigned!(u8, u16, u32, u64);
 
-impl TryFrom<FieldValue> for f32 {
-    type Error = FieldValueConversionError;
-    fn try_from(v: FieldValue) -> std::result::Result<Self, Self::Error> {
-        match v {
-            FieldValue::F32(val) => Ok(val),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for bool {
-    type Error = FieldValueConversionError;
-    fn try_from(v: FieldValue) -> std::result::Result<Self, Self::Error> {
-        match v {
-            FieldValue::Bool(val) => Ok(val),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for [f32; 2] {
-    type Error = FieldValueConversionError;
-    fn try_from(v: FieldValue) -> std::result::Result<Self, Self::Error> {
-        match v {
-            FieldValue::Vector2(val) => Ok(val),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for [f32; 3] {
-    type Error = FieldValueConversionError;
-    fn try_from(v: FieldValue) -> std::result::Result<Self, Self::Error> {
-        match v {
-            FieldValue::Vector3(val) | FieldValue::QAngle(val) => Ok(val),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for [f32; 4] {
-    type Error = FieldValueConversionError;
-    fn try_from(v: FieldValue) -> std::result::Result<Self, Self::Error> {
-        match v {
-            FieldValue::Vector4(val) => Ok(val),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
 macro_rules! impl_try_from_ref_integer {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -223,60 +173,36 @@ macro_rules! impl_try_from_ref_integer {
 
 impl_try_from_ref_integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 
-impl TryFrom<&FieldValue> for f32 {
-    type Error = FieldValueConversionError;
+// Only these Copy variants have identical owned and borrowed semantics.
+// Borrowed integers additionally allow checked conversions across signedness.
+macro_rules! impl_copy_conversion {
+    ($ty:ty, $($variant:ident)|+) => {
+        impl TryFrom<&FieldValue> for $ty {
+            type Error = FieldValueConversionError;
 
-    fn try_from(value: &FieldValue) -> std::result::Result<Self, Self::Error> {
-        match value {
-            FieldValue::F32(value) => Ok(*value),
-            _ => Err(FieldValueConversionError),
+            fn try_from(value: &FieldValue) -> std::result::Result<Self, Self::Error> {
+                match value {
+                    $(FieldValue::$variant(value))|+ => Ok(*value),
+                    _ => Err(FieldValueConversionError),
+                }
+            }
         }
-    }
+
+        impl TryFrom<FieldValue> for $ty {
+            type Error = FieldValueConversionError;
+
+            fn try_from(value: FieldValue) -> std::result::Result<Self, Self::Error> {
+                Self::try_from(&value)
+            }
+        }
+    };
 }
 
-impl TryFrom<&FieldValue> for bool {
-    type Error = FieldValueConversionError;
-
-    fn try_from(value: &FieldValue) -> std::result::Result<Self, Self::Error> {
-        match value {
-            FieldValue::Bool(value) => Ok(*value),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
-impl TryFrom<&FieldValue> for [f32; 2] {
-    type Error = FieldValueConversionError;
-
-    fn try_from(value: &FieldValue) -> std::result::Result<Self, Self::Error> {
-        match value {
-            FieldValue::Vector2(value) => Ok(*value),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
-impl TryFrom<&FieldValue> for [f32; 3] {
-    type Error = FieldValueConversionError;
-
-    fn try_from(value: &FieldValue) -> std::result::Result<Self, Self::Error> {
-        match value {
-            FieldValue::Vector3(value) | FieldValue::QAngle(value) => Ok(*value),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
-
-impl TryFrom<&FieldValue> for [f32; 4] {
-    type Error = FieldValueConversionError;
-
-    fn try_from(value: &FieldValue) -> std::result::Result<Self, Self::Error> {
-        match value {
-            FieldValue::Vector4(value) => Ok(*value),
-            _ => Err(FieldValueConversionError),
-        }
-    }
-}
+impl_copy_conversion!(f32, F32);
+impl_copy_conversion!(bool, Bool);
+impl_copy_conversion!([f32; 2], Vector2);
+impl_copy_conversion!([f32; 3], Vector3 | QAngle);
+impl_copy_conversion!([f32; 4], Vector4);
 
 #[cfg(test)]
 mod tests {
@@ -353,12 +279,14 @@ mod tests {
     #[test]
     fn try_from_u32_to_signed_fails() {
         let v = FieldValue::U32(1);
+        assert_eq!(i32::try_from(&v).unwrap(), 1);
         assert!(i32::try_from(v).is_err());
     }
 
     #[test]
     fn try_from_i32_to_unsigned_fails() {
         let v = FieldValue::I32(1);
+        assert_eq!(u32::try_from(&v).unwrap(), 1);
         assert!(u32::try_from(v).is_err());
     }
 

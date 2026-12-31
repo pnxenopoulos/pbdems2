@@ -1,5 +1,5 @@
 use pbdems2::entity::{
-    BareCharEncoding, DecodeProfile, FlattenedField, FlattenedSerializer,
+    BareCharEncoding, DecodeProfile, Decoder, FlattenedField, FlattenedSerializer,
     FlattenedSerializerDefinition, PreciseQAngleMode, SerializerContainer,
 };
 
@@ -13,13 +13,13 @@ const SCALAR_PROFILE: DecodeProfile =
     DecodeProfile::new(BareCharEncoding::UnsignedVarint, PreciseQAngleMode::Raw)
         .with_pitch_yaw_qangles();
 
-fn decoder_name(
+fn decoder(
     profile: DecodeProfile,
     var_type: &str,
     var_name: &str,
     bit_count: Option<i32>,
     encoder: Option<&str>,
-) -> String {
+) -> Decoder {
     let mut symbols = vec!["CTest".to_owned(), var_type.to_owned(), var_name.to_owned()];
     let var_encoder_sym = encoder.map(|encoder| {
         symbols.push(encoder.to_owned());
@@ -40,68 +40,68 @@ fn decoder_name(
     )
     .unwrap();
 
-    format!(
-        "{:?}",
-        serializers.get("CTest").unwrap().fields[0].metadata.decoder
-    )
+    serializers.get("CTest").unwrap().fields[0]
+        .metadata
+        .decoder
+        .clone()
 }
 
 #[test]
 fn bare_char_follows_the_profile() {
-    assert_eq!(
-        decoder_name(STRING_PROFILE, "char", "m_value", None, None),
-        "String"
-    );
-    assert_eq!(
-        decoder_name(SCALAR_PROFILE, "char", "m_value", None, None),
-        "U64"
-    );
+    assert!(matches!(
+        decoder(STRING_PROFILE, "char", "m_value", None, None),
+        Decoder::String
+    ));
+    assert!(matches!(
+        decoder(SCALAR_PROFILE, "char", "m_value", None, None),
+        Decoder::U64
+    ));
 }
 
 #[test]
 fn ammo_field_is_an_explicit_override() {
-    assert_eq!(
-        decoder_name(STRING_PROFILE, "uint16", "m_ammo", None, None),
-        "Ammo"
-    );
-    assert_eq!(
-        decoder_name(SCALAR_PROFILE, "uint16", "m_ammo", None, None),
-        "U64"
-    );
+    assert!(matches!(
+        decoder(STRING_PROFILE, "uint16", "m_ammo", None, None),
+        Decoder::Ammo
+    ));
+    assert!(matches!(
+        decoder(SCALAR_PROFILE, "uint16", "m_ammo", None, None),
+        Decoder::U64
+    ));
 }
 
 #[test]
 fn angle_conventions_follow_the_profile() {
-    assert_eq!(
-        decoder_name(
+    assert!(matches!(
+        decoder(
             SCALAR_PROFILE,
             "QAngle",
             "m_angle",
             Some(10),
             Some("qangle_pitch_yaw"),
         ),
-        "QAnglePitchYaw { bit_count: 10 }"
-    );
-    assert_eq!(
-        decoder_name(
+        Decoder::QAnglePitchYaw { bit_count: 10 }
+    ));
+    assert!(matches!(
+        decoder(
             SCALAR_PROFILE,
             "QAngle",
             "m_angle",
             Some(20),
             Some("qangle_precise"),
         ),
-        "QAnglePreciseRaw"
-    );
-    assert_eq!(
-        decoder_name(
+        Decoder::QAnglePreciseRaw
+    ));
+    assert!(matches!(
+        decoder(
             STRING_PROFILE,
             "QAngle",
             "m_angle",
             Some(20),
             Some("qangle_precise"),
         ),
-        "QAnglePrecise"
-    );
+        Decoder::QAnglePrecise
+    ));
 }
 
 #[test]
@@ -145,19 +145,16 @@ fn game_defined_type_overrides_are_data_driven() {
 #[test]
 fn fixed8_requires_an_explicit_encoder_in_both_profiles() {
     for profile in [STRING_PROFILE, SCALAR_PROFILE] {
-        for (var_type, default, fixed) in [
-            ("int8", "I64", "I64Fixed8"),
-            ("uint8", "U64", "U64Fixed8"),
-            ("MoveType_t", "U64", "U64Fixed8"),
-        ] {
-            assert_eq!(
-                decoder_name(profile, var_type, "m_value", None, None),
-                default
-            );
-            assert_eq!(
-                decoder_name(profile, var_type, "m_value", None, Some("fixed8")),
-                fixed
-            );
+        for var_type in ["int8", "uint8", "MoveType_t"] {
+            let default = decoder(profile, var_type, "m_value", None, None);
+            let fixed = decoder(profile, var_type, "m_value", None, Some("fixed8"));
+            if var_type == "int8" {
+                assert!(matches!(default, Decoder::I64));
+                assert!(matches!(fixed, Decoder::I64Fixed8));
+            } else {
+                assert!(matches!(default, Decoder::U64));
+                assert!(matches!(fixed, Decoder::U64Fixed8));
+            }
         }
     }
 }

@@ -2,6 +2,21 @@
 
 Notable pbdems2 changes live here.
 
+## v0.4.5
+
+- Reuse short field-path lists across full, projected and skipped entity
+  updates. Each decoder has a bounded cache and verifies the entire encoding.
+- Skip consecutive integer elements together when a query excludes the whole
+  dynamic array. Preserve partial selections, decoding limits and error positions.
+- Share bounded Snappy decompression across command bodies, string tables and
+  individual entries while preserving their separate limits and errors.
+- Parse field type syntax once for serializer metadata and decoder selection.
+  Treat reversed angle brackets as a plain type name instead of panicking.
+- Consolidate field conversions and prepared playback while preserving integer
+  conversion rules, inclusive seeks and exclusive segment boundaries.
+- Share entity and playback test fixtures and strengthen checks for checkpoint
+  replay, nested types, decoder profiles and decompression limits.
+
 ## v0.4.4
 
 - Add `PlaybackSession::collect_entity_snapshots` for projected tick data and

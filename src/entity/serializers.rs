@@ -525,18 +525,19 @@ impl SerializerContainer {
                     .map(resolve_sym)
                     .map(String::from);
 
-                let field_type = parse_type(&var_type);
-                let mut metadata = field_decoder::get_field_metadata(
+                let shape = TypeShape::parse(&var_type);
+                let field_type = shape.field_type();
+                let mut metadata = field_decoder::FieldEncoding {
                     profile,
-                    &var_type,
-                    &var_name,
-                    field_proto.bit_count,
-                    field_proto.low_value,
-                    field_proto.high_value,
-                    field_proto.encode_flags,
-                    var_encoder.as_deref(),
-                    field_serializer_name.is_some(),
-                );
+                    var_name: &var_name,
+                    bit_count: field_proto.bit_count,
+                    low_value: field_proto.low_value,
+                    high_value: field_proto.high_value,
+                    encode_flags: field_proto.encode_flags,
+                    var_encoder: var_encoder.as_deref(),
+                    has_field_serializer: field_serializer_name.is_some(),
+                }
+                .metadata(shape);
 
                 // Polymorphic fields (e.g. `m_pGameModeRules`) encode a presence
                 // bool followed by a ubitvar selecting the concrete sub-type,
@@ -672,65 +673,66 @@ impl SerializerContainer {
     }
 }
 
+/// Borrow the outer type syntax so both the public description and wire
+/// decoder can use the same parse without allocating a second type tree.
+#[derive(Clone, Copy)]
+pub(super) enum TypeShape<'a> {
+    Scalar(&'a str),
+    Pointer(&'a str),
+    Array(&'a str, &'a str),
+    Generic(&'a str, &'a str),
+}
+
+impl<'a> TypeShape<'a> {
+    pub(super) fn parse(s: &'a str) -> Self {
+        let s = s.trim();
+        if let Some(base) = s.strip_suffix('*') {
+            Self::Pointer(base.trim())
+        } else if let Some((base, count)) = s.strip_suffix(']').and_then(|s| s.split_once('[')) {
+            Self::Array(base.trim(), count.trim())
+        } else if let Some((base, rest)) = s.split_once('<')
+            && let Some((inner, _)) = rest.rsplit_once('>')
+        {
+            Self::Generic(base.trim(), inner.trim())
+        } else {
+            Self::Scalar(s)
+        }
+    }
+
+    fn field_type(self) -> FieldType {
+        let mut field = FieldType {
+            base_type: String::new(),
+            pointer: false,
+            generic_type: None,
+            array_length: None,
+            count: None,
+        };
+        let base = match self {
+            Self::Scalar(base) => base,
+            Self::Pointer(base) => {
+                field.pointer = true;
+                base
+            }
+            Self::Array(base, count) => {
+                match count.parse() {
+                    Ok(n) => field.array_length = Some(n),
+                    Err(_) => field.count = Some(count.to_owned()),
+                }
+                base
+            }
+            Self::Generic(base, inner) => {
+                field.generic_type = Some(Box::new(parse_type(inner)));
+                base
+            }
+        };
+        field.base_type = base.to_owned();
+        field
+    }
+}
+
 /// Parse a var_type string into a FieldType.
 pub fn parse_type(s: &str) -> FieldType {
-    let s = s.trim();
-
-    // Check for pointer
-    if let Some(stripped) = s.strip_suffix('*') {
-        return FieldType {
-            base_type: stripped.trim().to_string(),
-            pointer: true,
-            generic_type: None,
-            array_length: None,
-            count: None,
-        };
-    }
-
-    // Check for array: type[length]
-    if let Some(bracket_pos) = s.find('[')
-        && s.ends_with(']')
-    {
-        let base = s[..bracket_pos].trim();
-        let len_str = s[bracket_pos + 1..s.len() - 1].trim();
-        let array_length = len_str.parse::<usize>().ok();
-        let count = if array_length.is_none() {
-            Some(len_str.to_string())
-        } else {
-            None
-        };
-        return FieldType {
-            base_type: base.to_string(),
-            pointer: false,
-            generic_type: None,
-            array_length,
-            count,
-        };
-    }
-
-    // Check for generic: Type< InnerType >
-    if let Some(angle_pos) = s.find('<')
-        && let Some(close_pos) = s.rfind('>')
-    {
-        let base = s[..angle_pos].trim();
-        let inner = s[angle_pos + 1..close_pos].trim();
-        return FieldType {
-            base_type: base.to_string(),
-            pointer: false,
-            generic_type: Some(Box::new(parse_type(inner))),
-            array_length: None,
-            count: None,
-        };
-    }
-
-    // Simple type
-    FieldType {
-        base_type: s.to_string(),
-        pointer: false,
-        generic_type: None,
-        array_length: None,
-        count: None,
-    }
+    TypeShape::parse(s).field_type()
 }
 
 #[cfg(test)]
@@ -786,6 +788,19 @@ mod tests {
         let ft = parse_type("CHandle< CBaseEntity >");
         assert_eq!(ft.base_type, "CHandle");
         assert_eq!(ft.generic_type.as_ref().unwrap().base_type, "CBaseEntity");
+
+        let outer = parse_type("CNetworkUtlVectorBase< CHandle< CBaseEntity > >");
+        assert_eq!(outer.base_type, "CNetworkUtlVectorBase");
+        let handle = outer.generic_type.unwrap();
+        assert_eq!(handle.base_type, "CHandle");
+        assert_eq!(handle.generic_type.unwrap().base_type, "CBaseEntity");
+    }
+
+    #[test]
+    fn reversed_angle_brackets_are_not_a_generic_type() {
+        let field = parse_type("CHandle> <");
+        assert_eq!(field.base_type, "CHandle> <");
+        assert!(field.generic_type.is_none());
     }
 
     #[test]

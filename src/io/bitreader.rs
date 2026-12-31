@@ -481,6 +481,32 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    // Skip only complete values. Leave a truncated value at its start so
+    // the ordinary field decoder reports the exact field and cursor.
+    pub(crate) fn skip_varints(&mut self, mut count: usize) -> usize {
+        let total = count;
+        while count != 0 {
+            // Seven bytes fit in one word even at an unaligned bit offset.
+            // Each clear high bit ends a value. Stop at the last complete
+            // one so a partial varint never loses its ten-byte limit.
+            if count >= 7 && self.bits_remaining() >= 56 {
+                let ends = !self.peek_bits_unchecked(56) & 0x0080_8080_8080_8080;
+                if ends != 0 {
+                    self.position += 64 - ends.leading_zeros() as usize;
+                    count -= ends.count_ones() as usize;
+                    continue;
+                }
+            }
+            let start = self.position;
+            if self.skip_varint().is_err() {
+                self.position = start;
+                break;
+            }
+            count -= 1;
+        }
+        total - count
+    }
+
     /// Skip a bitcoord value.
     pub fn skip_bitcoord(&mut self) -> Result<()> {
         let has_int = self.read_bool()?;
